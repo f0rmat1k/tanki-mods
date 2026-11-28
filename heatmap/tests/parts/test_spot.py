@@ -1,0 +1,227 @@
+# -*- coding: utf-8 -*-
+"""Part 'spot' of the offline test of mod_heatmap (see run_offline.py, which runs all the parts
+at once). The spot light: would a shot now get the player spotted."""
+import os
+TESTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+execfile(os.path.join(TESTS_DIR, 'harness.py'))
+import struct  # noqa: E402
+import zipfile  # noqa: E402
+
+# ---- a map of our own: a space.bin with bushes where the checks want them ----
+BUSH_SRT = 'vegetation/Shrubs/Bush_Test.srt'
+TREE_SRT = 'vegetation/Trees/Tree_Test_20m.srt'
+
+
+def srt_file(extents):
+    return b'SRT 06.0.0' + b'\x00' * 10 + struct.pack('<6f', *extents) + b'\x00' * 64
+
+
+def space_bin(bushes):
+    """A space.bin with string table and SpeedTree instances: bushes [(srt path, x, y, z)]."""
+    paths = sorted(set(b[0] for b in bushes))
+    keys = dict((p, 1000 + i) for i, p in enumerate(paths))
+    blob = b''.join(paths)
+    table, at = b'', 0
+    for p in paths:
+        table += struct.pack('<III', keys[p], at, len(p))
+        at += len(p)
+    bwst = struct.pack('<II', 12, len(paths)) + table + struct.pack('<I', len(blob)) + blob
+    sptr = struct.pack('<II', 80, len(bushes))
+    for path, x, y, z in bushes:
+        sptr += struct.pack('<16f', 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1)
+        sptr += struct.pack('<I', keys[path]) + b'\x00' * 12
+    sections = [(b'BWST', bwst), (b'SpTr', sptr)]
+    head = b'BWTB' + struct.pack('<I', 1) + b'\x00' * 12 + struct.pack('<I', len(sections))
+    off = len(head) + 24 * len(sections)
+    table, body = b'', b''
+    for magic, data in sections:
+        table += magic + struct.pack('<IQQ', 1, off + len(body), len(data))
+        body += data
+    return head + table + body
+
+
+FILES[BUSH_SRT] = srt_file((-4.0, -1.0, -3.0, 4.0, 5.0, 3.0))
+FILES[TREE_SRT] = srt_file((-3.0, 0.0, -3.0, 3.0, 20.0, 3.0))
+
+
+def use_map(name, bushes):
+    FILES['spaces/%s/space.bin' % name] = space_bin(bushes)
+    STATE.player.arena = Obj(arenaType=Obj(geometryName=name))
+
+
+# ---- the player's vehicle and an enemy 250 m ahead ----
+STATE.target = None
+del ENTITIES[enemy.id]
+me = Vehicle(1, 1, (0.0, 0.0, 0.0), 0.0)
+ENTITIES[me.id] = me
+STATE.player.vehicleTypeDescriptor = Obj(
+    type=Obj(compactDescr=5001, invisibility=(0.2, 0.4)),
+    miscAttrs={'invisibilityFactor': 1.0, 'invisibilityFactorAtShot': 0.3},
+    gun=Obj(invisibilityFactorAtShot=0.3))
+SPEED = [0.0]
+STATE.player.getOwnVehicleSpeeds = lambda: (SPEED[0], 0.0)
+spotter = Vehicle(70, 2, (0.0, 0.0, 250.0), math.radians(180.0))
+spotter.typeDescriptor.turret = Obj(circularVisionRadius=400.0)
+ENTITIES[spotter.id] = spotter
+use_map('open_field', [])
+g.cfg['debug'] = True
+# the heatmap off: the light does without it, and the rays counted below are the light's
+g.apply_settings({'spot_light': True, 'enabled': False})
+
+
+def light():
+    """What the light shows: 2 red, 1 yellow, 0 green, None off; and its picture."""
+    c = g.spot.comp
+    check(c is not None and c.visible and c in ROOTS, 'the light is on screen')
+    return g.spot.lit
+
+
+def settle():
+    g.spot.found.clear()
+    frames(30)
+    return light()
+
+
+check(abs(g.spot.camo(STATE.player) - 0.12) < 1e-9,
+      'concealment at a shot from the vehicle type: 40% still, a third of it at a shot')
+check(settle() == 2, 'in the open, 250 m from an enemy that sees 400 m: red')
+c = g.spot.comp
+lamp = int(round(hm.LIGHT_LAMP))
+check(abs(c.position[0] + c.width / 1920.0) < 0.01
+      and abs((1.0 - c.position[1]) / 2.0 * 1080 + c.height - (1080 - 150)) < 1.0,
+      'the light stands in the middle, its bottom 150 px over the bottom of the screen')
+with open(os.path.join(CACHE, c.textureName.split('/')[-1]), 'rb') as f:
+    open(os.path.join(OUT, 'spot_red.png'), 'wb').write(f.read())
+# a bush 150 m from the player on the sight line: hidden
+use_map('one_bush', [(BUSH_SRT, 0.0, 0.0, 100.0)])
+check(settle() == 0, 'a bush far ahead on the line: green')
+check(g.spot.flora is not None and len(g.spot.flora.items) == 1 and g.spot.flora_map == 'one_bush',
+      'the trees and bushes of the map are read when it changes')
+with open(os.path.join(CACHE, g.spot.comp.textureName.split('/')[-1]), 'rb') as f:
+    open(os.path.join(OUT, 'spot_green.png'), 'wb').write(f.read())
+# the same bush right in front of the player: a shot gives it away
+use_map('near_bush', [(BUSH_SRT, 0.0, 0.0, 8.0)])
+check(settle() == 2, 'a bush within 15 m of the player does not hide a shot: red')
+# a bush beside the line does not count
+use_map('bush_aside', [(BUSH_SRT, 30.0, 0.0, 100.0)])
+check(settle() == 2, 'a bush 30 m beside the line: red')
+# a crown high over the line does not count either
+use_map('tree', [(TREE_SRT, 0.0, 0.0, 100.0)])
+check(settle() == 2, 'under the crown of a tall tree the line is open: red')
+# nearer: the answer depends on the enemy's crew
+use_map('one_bush_2', [(BUSH_SRT, 0.0, 0.0, 100.0)])
+spotter.matrix.translation = (0.0, 0.0, 192.0)
+check(settle() == 1, 'nearer, only an enemy with a good crew and equipment sees: yellow')
+with open(os.path.join(CACHE, g.spot.comp.textureName.split('/')[-1]), 'rb') as f:
+    open(os.path.join(OUT, 'spot_yellow.png'), 'wb').write(f.read())
+g.apply_settings({'spot_view_max': 1.0})
+check(settle() == 0, 'with spot_view_max 1.0 that is green')
+g.apply_settings({'spot_view_max': 1.3})
+# two bushes: hidden even close
+use_map('two_bushes', [(BUSH_SRT, 0.0, 0.0, 100.0), (BUSH_SRT, 0.0, 0.0, 60.0)])
+spotter.matrix.translation = (0.0, 0.0, 120.0)
+check(settle() == 0, 'two bushes on the line: hidden 120 m away')
+# 50 m: always seen
+spotter.matrix.translation = (0.0, 0.0, 45.0)
+check(settle() == 2, 'nearer than 50 m: red whatever is between')
+spotter.matrix.translation = (0.0, 0.0, 250.0)
+# a building between: hidden
+use_map('open_field_2', [])
+WALL['x'] = 5.0
+check(settle() == 0, 'a building between: green')
+WALL['x'] = None
+check(settle() == 2, 'red again in the open')
+# beyond the view range
+spotter.matrix.translation = (0.0, 0.0, 600.0)
+check(settle() == 0, '600 m away: green')
+spotter.matrix.translation = (0.0, 0.0, 250.0)
+# the hangar's figures (crew, equipment, camouflage) replace the vehicle type's
+hangar_params = {}
+
+
+class VehicleParams(object):
+    def __init__(self, vehicle):
+        self.invisibilityMovingFactor = hangar_params['moving']
+        self.invisibilityStillFactor = hangar_params['still']
+
+
+module('gui')
+module('gui.shared')
+module('gui.shared.items_parameters')
+module('gui.shared.items_parameters.params', VehicleParams=VehicleParams)
+hangar_params.update(moving=(0.3, 0.09), still=(0.6, 0.6))
+HANGAR.item = Obj(intCD=5001)
+HANGAR.onChanged()
+check(saved()['_camo'] == {'5001': [0.3, 0.6, 0.09, 0.6]} and g.cfg['_camo']['5001'][3] == 0.6,
+      'the hangar vehicle\'s concealment is kept in the settings file')
+check(abs(g.spot.camo(STATE.player) - 0.6) < 1e-9 and settle() == 0,
+      'with it, 60% at a shot: green at 250 m in the open')
+SPEED[0] = 5.0
+check(abs(g.spot.camo(STATE.player) - 0.09) < 1e-9 and settle() == 2,
+      'moving: its moving figure, red')
+SPEED[0] = 0.0
+hangar_params.update(moving=(30.0, 9.0), still=(60.0, 60.0))
+HANGAR.onChanged()
+check(saved()['_camo']['5001'] == [0.3, 0.6, 0.09, 0.6], 'percent figures are taken as shares')
+g.apply_settings({'_camo': {}})
+frames(30)        # the light is worked out again with that
+# nothing more is cast while nothing moves
+calls = WALL['calls']
+frames(50)
+check(WALL['calls'] == calls, 'nothing moved: no new rays (%d)' % (WALL['calls'] - calls))
+frames(100)
+check(WALL['calls'] > calls, 'but again after a second')
+# off and on
+check(light() == 2, 'red before turning it off')
+g.apply_settings({'spot_light': False})
+frames(5)
+check(not g.spot.comp.visible and not g.spot.found, 'off: no light, no looks')
+g.apply_settings({'spot_light': True})
+frames(5)
+game.handleKeyEvent(PANEL_KEY)
+check(click(('toggle', 'spot_light')) is True and g.cfg['spot_light'] is False
+      and saved()['spot_light'] is False, 'the panel turns it off')
+panel_png('panel_spot.png')
+check(click(('toggle', 'spot_light')) is True and g.cfg['spot_light'] is True, 'and on')
+game.handleKeyEvent(KeyEvent(1))
+del ENTITIES[spotter.id]
+frames(5)
+check(light() is None, 'no enemy in sight: all lamps off')
+STATE.player.isVehicleAlive = False
+frames(40)        # with nothing to show the mod looks every 0.3 s
+check(not g.spot.comp.visible, 'the player dies: no light')
+STATE.player.isVehicleAlive = True
+ENTITIES[spotter.id] = spotter
+
+# ---- a real map of the game: reading it, and what a look there costs ----
+PKG = os.path.join(TESTS_DIR, '..', '..', '..', 'res', 'packages', '05_prohorovka_bin.pkg')
+if os.path.isfile(PKG):
+    space = zipfile.ZipFile(PKG).read('spaces/05_prohorovka/space.bin')
+    asked = set()
+
+    def any_srt(path):
+        asked.add(path)
+        return (-4.0, -1.0, -3.0, 4.0, 5.0, 3.0)
+    t0 = time.clock()
+    items = hm.read_flora(space, any_srt)
+    took = time.clock() - t0
+    flora = hm.Flora(items)
+    print('     Prohorovka: %d trees and bushes of %d kinds, read in %.2f s'
+          % (len(items), len(asked), took))
+    check(len(items) > 5000 and any('Bush_Wild_5m' in p for p in asked)
+          and all(-1000 < x < 1000 and -1000 < z < 1000 for x, z, _, _, _ in items),
+          'the trees and bushes of a real map are read, all on the map')
+    # the costliest look: a full 445 m line across the map, five points
+    eye = (-300.0, 30.0, -300.0)
+    pts = [(10.0 + k, 2.0, 10.0) for k in range(5)]
+    t0 = time.clock()
+    for _ in range(20):
+        hm.spot_level(eye, pts, 0.12, 400.0, 445.0, 0.5, flora, lambda a, b: False)
+    per = (time.clock() - t0) / 20
+    print('     a look at one enemy 440 m away: %.2f ms' % (per * 1e3))
+    check(per < 0.010, 'a look at one enemy takes well under a frame (%.2f ms)' % (per * 1e3))
+else:
+    print('     no game files at %s: the real map is not read' % PKG)
+del ENTITIES[spotter.id]
+del ENTITIES[me.id]
+finish()

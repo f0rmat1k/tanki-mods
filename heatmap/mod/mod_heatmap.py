@@ -71,6 +71,10 @@ drum, the shells left in it, blue; violet for an autoreloading gun. They are cou
 shots the client sees it fire, with the reload times of its gun (Drum); a number that is only a
 guess (nothing seen yet, or a reload could have been done) is pale. It stands beside the "!",
 the two together centered over the vehicle (ThreatMarks._place).
+Spot light (`spot_light`, on by default, a toggle in the panel): a light over the ammo panel, red
+if a shot now gets the player spotted by an enemy it can see, yellow if only by one with a good
+crew and equipment, green if by none: the game's rule with the concealment of the player's
+vehicle at a shot and the trees and bushes of the map on each sight line (SpotLight).
 Known limit: the shot is a straight line from the gun (no ballistic drop).
 """
 import json
@@ -100,7 +104,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.3.0'
+__version__ = '1.4.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -145,6 +149,13 @@ DEFAULTS = {
     'threat_margin': 0.05,    # the armor must be below the penetration by this share
     'clip_marks': True,       # over enemies with a drum, the shells left in it: blue, and
                               # violet for an autoreloading gun; pale when it is a guess
+    'spot_light': True,       # a light over the ammo panel: would a shot now get you spotted
+    'spot_view_min': 1.0,     # the enemies' view range, times the base of their turret: the
+    'spot_view_max': 1.3,     # least (red: spotted even so) and the most (green: not even so)
+    'spot_bush': 0.5,         # concealment a tree or a bush on the sight line gives
+    'spot_light_x': 0,        # where the light is: pixels right of the middle of the screen ...
+    'spot_light_y': 150,      # ... and up from its bottom, on a screen 1080 lines high
+    '_camo': {},              # concealment of your vehicles from the hangar: measured, not set
     'debug': False,
 }
 
@@ -1113,7 +1124,7 @@ LEGEND = (('pen', u'пробитие'), ('marginal', u'на грани'), ('no_p
 # what "defaults" in the panel puts back
 PANEL_DEFAULTS = ('enabled', 'quality') + TUNING_KEYS + ('alpha', 'hide_covered',
                   'best_point', 'show_allies', 'show_all_visible', 'xray', 'threat_marks',
-                  'clip_marks')
+                  'clip_marks', 'spot_light')
 TRANSPARENCY_STEP = 5     # percent
 
 
@@ -1233,7 +1244,7 @@ def render_panel(cfg, res, font, measured=None):
     W, PAD, ROW = PANEL_W, P_PAD, P_ROW
     th = font.height if font is not None else 14
     width = font.width if font is not None else (lambda text: 0)
-    h = P_HEADER + 8 + ROW * 11 + P_HINT_ROW + P_FOOTER
+    h = P_HEADER + 8 + ROW * 12 + P_HINT_ROW + P_FOOTER
     c = Canvas(W, h, P_BG)
     hits = []
 
@@ -1341,6 +1352,8 @@ def render_panel(cfg, res, font, measured=None):
     toggle(y, 'threat_marks', u'«!» над врагами, что пробьют меня')
     y += ROW
     toggle(y, 'clip_marks', u'Сколько осталось в барабане у врагов')
+    y += ROW
+    toggle(y, 'spot_light', u'Светофор: засветят ли при выстреле')
     y += ROW
 
     y += 8
@@ -2852,6 +2865,432 @@ class ThreatMarks(object):
                     lfp_cells, rays))
 
 
+# ---- the spot light: would a shot now get the player spotted? ----
+
+VIS_MIN, VIS_MAX = 50.0, 445.0   # constants.VISIBILITY: always seen nearer, never seen farther
+SPOT_PERIOD = 0.25        # seconds between two looks at one enemy ...
+SPOT_RECAST = 1.0         # ... but rays only if it or the player moved, or after this long
+SPOT_STILL = 0.3          # meters the enemy's eye or a point of the player may move meanwhile
+SPOT_SLICE = 0.0008       # most seconds of looks a frame
+SPOT_BUSH_RULE = 15.0     # meters: leaves this near the player do not hide a vehicle that fires
+SPOT_SPEED = 1.0          # meters a second above which the player counts as moving
+SPOT_CELL = 16.0          # meters: the grid the trees and bushes are filed in
+SPOT_PAD = 4.0            # meters around a bush it is filed with (the points of the player
+                          # stand this far from the line to its middle)
+SPOT_TALL = 8.0           # meters: foliage taller than this is a tree, its leaves ...
+SPOT_CROWN = 0.35         # ... begin this share of its height up
+SPOT_SHRINK = 0.8         # the leaves fill this share of the box around a bush
+SPOT_EYE = 0.5            # meters the commander's eye is above the gun
+LIGHT_LAMP = 14           # pixels: a lamp of the light on a screen 1080 lines high
+LIGHT_RGB = ((235, 60, 50), (250, 205, 40), (70, 230, 80))   # red, yellow, green
+LIGHT_Z = 0.97
+
+
+def _space_sections(data):
+    """{magic: (offset, length)} of the sections of a BigWorld space.bin."""
+    if data[:4] != b'BWTB':
+        raise ValueError('not a space.bin')
+    n = struct.unpack_from('<I', data, 20)[0]
+    out = {}
+    for i in xrange(n):
+        magic, _, off, length = struct.unpack_from('<4sIQQ', data, 24 + i * 24)
+        out[magic] = (off, length)
+    return out
+
+
+def _space_strings(data, off):
+    """{key: string} of the BWST section: the names the other sections refer to."""
+    size, count = struct.unpack_from('<II', data, off)
+    blob = off + 8 + size * count
+    blob += 4
+    out = {}
+    for i in xrange(count):
+        key, at, length = struct.unpack_from('<III', data, off + 8 + i * size)
+        out[key] = data[blob + at:blob + at + length]
+    return out
+
+
+def srt_extents(data):
+    """(x0, y0, z0, x1, y1, z1) of a SpeedTree 6 file (.srt), None if it is not one."""
+    if data is None or data[:6] != b'SRT 06' or len(data) < 44:
+        return None
+    e = struct.unpack_from('<6f', data, 20)
+    if not (e[3] > e[0] and e[4] > e[1] and e[5] > e[2]):
+        return None
+    return e
+
+
+def read_flora(space, srt):
+    """[(x, z, radius, bottom, top)] of the leaves of every tree and bush of a map: the
+    SpeedTree instances of its space.bin (SpTr: a matrix and the key of the .srt), each a
+    vertical cylinder in its box (srt(path) gives the box of a .srt, or None); a tall tree only
+    from SPOT_CROWN of its height up."""
+    sections = _space_sections(space)
+    names = _space_strings(space, sections[b'BWST'][0])
+    off = sections[b'SpTr'][0]
+    size, count = struct.unpack_from('<II', space, off)
+    boxes = {}
+    out = []
+    sqrt = math.sqrt
+    for i in xrange(count):
+        p = off + 8 + i * size
+        m = struct.unpack_from('<16f', space, p)
+        key = struct.unpack_from('<I', space, p + 64)[0]
+        e = boxes.get(key, _MISSING)
+        if e is _MISSING:
+            path = names.get(key)
+            e = boxes[key] = srt(path) if path else None
+        if e is None:
+            continue
+        sx = sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2])
+        sy = sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6])
+        sz = sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10])
+        lx, lz = (e[0] + e[3]) * 0.5, (e[2] + e[5]) * 0.5
+        x = m[12] + lx * m[0] + lz * m[8]
+        z = m[14] + lx * m[2] + lz * m[10]
+        r = 0.25 * ((e[3] - e[0]) * sx + (e[5] - e[2]) * sz) * SPOT_SHRINK
+        y0, y1 = e[1] * sy, e[4] * sy
+        if y1 - y0 > SPOT_TALL:
+            y0 += (y1 - y0) * SPOT_CROWN
+        out.append((x, z, r, m[13] + y0, m[13] + y1))
+    return out
+
+
+class Flora(object):
+    """The leaves of a map's trees and bushes, filed in a grid of SPOT_CELL meters."""
+
+    def __init__(self, items):
+        self.items = items
+        self.cells = {}
+        floor, cell = math.floor, SPOT_CELL
+        for k, (x, z, r, _, _) in enumerate(items):
+            reach = r + SPOT_PAD
+            for ix in xrange(int(floor((x - reach) / cell)), int(floor((x + reach) / cell)) + 1):
+                for iz in xrange(int(floor((z - reach) / cell)),
+                                 int(floor((z + reach) / cell)) + 1):
+                    self.cells.setdefault((ix, iz), []).append(k)
+
+    def near(self, a, b):
+        """Indices of the foliage within SPOT_PAD of the line a-b (x, y, z), and some more."""
+        dx, dz = b[0] - a[0], b[2] - a[2]
+        n = int(math.sqrt(dx * dx + dz * dz) / (SPOT_CELL * 0.25)) + 1
+        seen, out = set(), set()
+        floor, cell, cells = math.floor, SPOT_CELL, self.cells
+        for s in xrange(n + 1):
+            t = float(s) / n
+            key = (int(floor((a[0] + dx * t) / cell)), int(floor((a[2] + dz * t) / cell)))
+            if key not in seen:
+                seen.add(key)
+                out.update(cells.get(key, ()))
+        return out
+
+    def leaves(self, a, b, ks):
+        """[(t in, t out)]: where the line a-b (from 0 at a to 1 at b) is in the leaves of
+        the foliage ks."""
+        ax, ay, az = a
+        dx, dy, dz = b[0] - ax, b[1] - ay, b[2] - az
+        qa = dx * dx + dz * dz
+        out = []
+        if qa < 1e-9:
+            return out
+        items = self.items
+        for k in ks:
+            x, z, r, y0, y1 = items[k]
+            fx, fz = ax - x, az - z
+            qb = 2.0 * (dx * fx + dz * fz)
+            qc = fx * fx + fz * fz - r * r
+            disc = qb * qb - 4.0 * qa * qc
+            if disc <= 0.0:
+                continue
+            root = math.sqrt(disc)
+            t0 = max(0.0, (-qb - root) / (2.0 * qa))
+            t1 = min(1.0, (-qb + root) / (2.0 * qa))
+            if t0 >= t1:
+                continue
+            # the part of that where the line is between the bottom and the top of the leaves
+            if abs(dy) > 1e-9:
+                u0, u1 = (y0 - ay) / dy, (y1 - ay) / dy
+                if u0 > u1:
+                    u0, u1 = u1, u0
+                t0, t1 = max(t0, u0), min(t1, u1)
+            elif not y0 <= ay <= y1:
+                continue
+            if t0 < t1:
+                out.append((t0, t1))
+        return out
+
+
+def spot_level(eye, points, camo, view_lo, view_hi, bush, flora, blocked):
+    """2 if a vehicle with `camo` (its concealment at the shot) is seen at one of `points` from
+    `eye` even by a view range of view_lo meters, 1 if by one of view_hi, else 0 (hidden).
+    Each sight line not `blocked` gets `bush` of concealment for every tree or bush it goes
+    through farther than SPOT_BUSH_RULE from the point; seen at range - (range - 50) * that."""
+    level = 0
+    ks = None
+    for p in points:
+        dx, dy, dz = p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]
+        dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if dist > max(view_hi, VIS_MIN) or blocked(eye, p):
+            continue
+        if dist <= VIS_MIN:
+            return 2
+        hide = camo
+        if flora is not None and bush > 0.0:
+            if ks is None:
+                ks = flora.near(eye, p)
+            for _, t1 in flora.leaves(eye, p, ks):
+                if (1.0 - t1) * dist >= SPOT_BUSH_RULE:
+                    hide += bush
+        hide = min(1.0, max(0.0, hide))
+        if dist <= view_lo - (view_lo - VIS_MIN) * hide:
+            return 2
+        if dist <= view_hi - (view_hi - VIS_MIN) * hide:
+            level = 1
+    return level
+
+
+def light_png(lamp, lit):
+    """The light: three lamps (red, yellow, green) in a dark box, the one of level `lit` on
+    (2 red, 1 yellow, 0 green; None: all off); (png, w, h)."""
+    pad = max(2, lamp // 4)
+    w, h = 3 * lamp + 4 * pad, lamp + 2 * pad
+    c = Canvas(w, h, (0, 0, 0, 0))
+    c.rect(1, 0, w - 1, h, (16, 16, 16, 210))
+    c.rect(0, 1, w, h - 1, (16, 16, 16, 210))
+    rr = lamp / 2.0
+    for i, rgb in enumerate(LIGHT_RGB):
+        on = lit is not None and 2 - i == lit
+        color = tuple(rgb) + (255,) if on else (int(rgb[0] * 0.25), int(rgb[1] * 0.25),
+                                                int(rgb[2] * 0.25), 255)
+        x0 = pad + i * (lamp + pad)
+        for y in xrange(lamp):
+            half = math.sqrt(max(0.0, rr * rr - (y + 0.5 - rr) ** 2))
+            c.rect(int(round(x0 + rr - half)), pad + y, int(round(x0 + rr + half)), pad + y + 1,
+                   color)
+    return c.png(), w, h
+
+
+class SpotLight(object):
+    """A light over the ammo panel: would a shot now get the player spotted by an enemy it
+    can see? Red: yes, even by an enemy whose view range is only spot_view_min times the
+    base of its turret; yellow: by one with spot_view_max times; green: by none of them.
+
+    The rule (constants.VISIBILITY; the hangar's figures, items/utils.getInvisibility): an
+    enemy with view range R sees the player at R - (R - 50) * C meters, nearer than 50 always,
+    farther than 445 never; C is the concealment of the player's vehicle right after a shot
+    (the hangar's "at shot" figure, stored when it is shown there; else from its type), plus
+    spot_bush for every tree or bush on the sight line farther than 15 m from the player (a
+    shot gives away the bushes nearer than that). The sight lines go from the enemy's eye to
+    five points of the player's hull, unless terrain or a building is between; one seen is
+    enough. The trees and bushes are those of the map's space.bin (read_flora), read once at
+    the start of a battle. The enemy's crew and equipment and the concealment of a bush are
+    not known to the client: they are the settings.
+    Enemies are looked at one at a time, SPOT_SLICE a frame at most; rays are cast again only
+    when the enemy or the player moved, or after SPOT_RECAST."""
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.flora = None         # Flora of the map, None: not read
+        self.flora_map = None     # the map it is of
+        self.found = {}           # enemy id -> (level, BigWorld.time(), key, cast time)
+        self.comp = None
+        self.tex = {}             # level or None -> (texture, w, h)
+        self.lit = _MISSING       # what the light shows now
+
+    def prepare(self, player):
+        """At the start of a battle: the trees and bushes of the map, once a map."""
+        try:
+            geometry = player.arena.arenaType.geometryName
+        except Exception:
+            return
+        if geometry == self.flora_map:
+            return
+        self.flora, self.flora_map = None, geometry
+        started = time.clock()
+        try:
+            section = ResMgr.openSection('spaces/%s/space.bin' % geometry)
+            space = section.asBinary if section is not None else None
+            if not space:
+                log('spot light: no space.bin of %s: bushes are not counted' % geometry)
+                return
+
+            def srt(path):
+                sec = ResMgr.openSection(path)
+                return srt_extents(sec.asBinary) if sec is not None else None
+            items = read_flora(space, srt)
+            space = None
+            self.flora = Flora(items)
+            log('spot light: %d trees and bushes of %s read in %.2f s'
+                % (len(items), geometry, time.clock() - started))
+        except Exception:
+            log('spot light: the trees and bushes of %s could not be read' % geometry,
+                traceback.format_exc())
+
+    def clear(self):
+        """Nothing shown, nothing known (the textures stay)."""
+        self.found.clear()
+        if self.comp is not None:
+            self.comp.visible = False
+        self.lit = _MISSING
+
+    def destroy(self):
+        """The end of a battle: the folder with the pictures is emptied."""
+        if self.comp is not None:
+            try:
+                GUI.delRoot(self.comp)
+            except Exception:
+                pass
+        self.comp = None
+        self.found.clear()
+        self.tex.clear()
+        self.lit = _MISSING
+
+    def _setting(self, key, lowest, highest):
+        try:
+            return min(max(float(self.owner.cfg[key]), lowest), highest)
+        except (KeyError, TypeError, ValueError):
+            return DEFAULTS[key]
+
+    def camo(self, player):
+        """Concealment of the player's vehicle right after a shot, as it moves or stands now."""
+        moving = False
+        try:
+            moving = abs(player.getOwnVehicleSpeeds()[0]) > SPOT_SPEED
+        except Exception:
+            pass
+        descr = player.vehicleTypeDescriptor
+        stored = self.owner.cfg.get('_camo') or {}
+        known = stored.get(str(descr.type.compactDescr))
+        if known and len(known) == 4:
+            return float(known[2 if moving else 3])
+        misc = getattr(descr, 'miscAttrs', None) or {}
+        base = descr.type.invisibility[0 if moving else 1] * misc.get('invisibilityFactor', 1.0)
+        shot = misc.get('invisibilityFactorAtShot', descr.gun.invisibilityFactorAtShot)
+        return base * shot
+
+    @staticmethod
+    def points(me):
+        """Five points of the player's hull: front, back, left, right, top."""
+        try:
+            app = me.appearance
+            hull = Math.Matrix(app.compoundModel.node('hull'))
+            lo, hi = app.collisions.getBoundingBox(1)[:2]
+            lo, hi = (lo[0], lo[1], lo[2]), (hi[0], hi[1], hi[2])
+        except Exception:
+            hull = Math.Matrix(me.matrix)
+            lo, hi = FALLBACK_BOX
+        cx, cy, cz = [(lo[k] + hi[k]) * 0.5 for k in xrange(3)]
+        out = []
+        V3 = Math.Vector3
+        for x, y, z in ((cx, cy, hi[2]), (cx, cy, lo[2]), (lo[0], cy, cz), (hi[0], cy, cz),
+                        (cx, hi[1], cz)):
+            p = hull.applyPoint(V3(x, y, z))
+            out.append((p.x, p.y, p.z))
+        return out
+
+    def frame(self, player, now, enemies):
+        """Look at the enemies (ThreatMarks._enemies) for SPOT_SLICE and show the light."""
+        self.prepare(player)      # turned on during a battle: the map is read now
+        my_id = getattr(player, 'playerVehicleID', None)
+        me = BigWorld.entities.get(my_id) if my_id is not None else None
+        for eid in list(self.found):
+            if eid not in enemies:
+                del self.found[eid]
+        if me is not None and enemies:
+            self._work(player, me, enemies, now)
+        levels = [f[0] for f in self.found.values()]
+        self._show(max(levels) if levels else None)
+
+    def _work(self, player, me, enemies, now):
+        deadline = time.clock() + SPOT_SLICE
+        points = None
+        camo = view_min = view_max = bush = None
+        due = sorted(enemies, key=lambda eid: self.found[eid][1] if eid in self.found else -1e9)
+        for eid in due:
+            f = self.found.get(eid)
+            if f is not None and now - f[1] < SPOT_PERIOD:
+                break
+            if time.clock() > deadline:
+                break
+            enemy = enemies[eid]
+            if points is None:
+                points = self.points(me)
+                camo = self.camo(player)
+                view_min = self._setting('spot_view_min', 0.5, 2.0)
+                view_max = max(view_min, self._setting('spot_view_max', 0.5, 2.0))
+                bush = self._setting('spot_bush', 0.0, 1.0)
+            try:
+                g = _gun_point(enemy)
+                eye = (g[0], g[1] + SPOT_EYE, g[2])
+                base = float(enemy.typeDescriptor.turret.circularVisionRadius)
+            except Exception:
+                self.found[eid] = (0, now, None, now)
+                continue
+            key = (eye, points, round(camo, 3))
+            if (f is not None and f[2] is not None and now - f[3] < SPOT_RECAST
+                    and not self._moved(f[2], key)):
+                self.found[eid] = (f[0], now, f[2], f[3])
+                continue
+            level = spot_level(eye, points, camo, min(VIS_MAX, base * view_min),
+                               min(VIS_MAX, base * view_max), bush, self.flora, self._blocked)
+            if self.owner.cfg['debug'] and (f is None or f[0] != level):
+                log('spot light: %s %.0f m away, view %.0f-%.0f m, camo at shot %.2f: %s'
+                    % (getattr(getattr(enemy.typeDescriptor, 'type', None), 'name', eid),
+                       math.sqrt(sum((eye[k] - points[4][k]) ** 2 for k in xrange(3))),
+                       min(VIS_MAX, base * view_min), min(VIS_MAX, base * view_max), camo,
+                       ('hidden', 'maybe', 'spotted')[level]))
+            self.found[eid] = (level, now, key, now)
+
+    @staticmethod
+    def _moved(a, b):
+        if abs(a[2] - b[2]) > 1e-3:
+            return True
+        for p, q in zip((a[0],) + tuple(a[1]), (b[0],) + tuple(b[1])):
+            if abs(p[0] - q[0]) + abs(p[1] - q[1]) + abs(p[2] - q[2]) > SPOT_STILL:
+                return True
+        return False
+
+    @staticmethod
+    def _blocked(a, b):
+        """Terrain or a building between a and b (the static scene, as shells meet it)."""
+        try:
+            V3 = Math.Vector3
+            return BigWorld.collideSegment(BigWorld.player().spaceID, V3(*a), V3(*b),
+                                           SCENE_FLAGS) is not None
+        except Exception:
+            return False
+
+    def _show(self, lit):
+        """The light with level `lit` on (None: all off), where the settings put it."""
+        owner = self.owner
+        sw, sh = GUI.screenResolution()[:2]
+        got = self.tex.get(lit)
+        if got is None:
+            png, w, h = light_png(max(8, int(round(LIGHT_LAMP * sh / 1080.0))), lit)
+            name = 'hm_light_%s_%d.png' % ('off' if lit is None else lit, os.getpid())
+            with open(os.path.join(owner.cache_dir, name), 'wb') as f:
+                f.write(png)
+            tex = '%s/%s' % (owner.cache_vfs, name)
+            try:
+                ResMgr.purge(tex)
+            except Exception:
+                pass
+            got = self.tex[lit] = (tex, w, h)
+        tex, w, h = got
+        c = self.comp
+        if c is None:
+            c = self.comp = ThreatMarks._new_comp(tex)
+        elif lit != self.lit:
+            c.textureName = tex
+        self.lit = lit
+        k = sh / 1080.0
+        x = sw * 0.5 + self._setting('spot_light_x', -5000.0, 5000.0) * k - w * 0.5
+        bottom = sh - self._setting('spot_light_y', 0.0, 5000.0) * k
+        c.width, c.height = w, h
+        c.position = (x / sw * 2.0 - 1.0, 1.0 - (bottom - h) / sh * 2.0, LIGHT_Z)
+        c.visible = True
+
+
 # ---- the mod ----
 
 class Heatmap(object):
@@ -2922,6 +3361,7 @@ class Heatmap(object):
         self._walls = {}            # entity id -> (time, behind a wall?)
         self.threats = ThreatMarks(self)
         self.drums = {}             # enemy id -> Drum (None: no clip) for the battle
+        self.spot = SpotLight(self)
         log('v%s loaded; cache=%s' % (__version__, self.cache_dir))
 
     # ---- files ----
@@ -3836,6 +4276,11 @@ class Heatmap(object):
         threats, clips = self._marks_on(player)
         if not (threats or clips):
             self.threats.clear()
+        spot = self._spot_on(player)
+        if spot:
+            self.spot.frame(player, BigWorld.time(), ThreatMarks._enemies(player))
+        else:
+            self.spot.clear()
         if not cfg['enabled'] or not self.cache_ready or not self._can_aim(player):
             self._drop()
             self._drop_secondaries()
@@ -3970,6 +4415,31 @@ class Heatmap(object):
         if handler is None or not getattr(handler, 'isGuiVisible', True):
             return False, False
         return threats, clips
+
+    def _spot_on(self, player):
+        """Whether the spot light is shown: on in the settings, the player alive in battle and
+        the interface shown."""
+        if not self.cfg.get('spot_light') or not self.cache_ready:
+            return False
+        if not isinstance(player, PlayerAvatar) or not getattr(player, 'isVehicleAlive', False):
+            return False
+        handler = getattr(player, 'inputHandler', None)
+        return handler is not None and bool(getattr(handler, 'isGuiVisible', True))
+
+    def store_camo(self, vehicle):
+        """In the hangar: the concealment of the vehicle shown, with its crew, equipment and
+        camouflage (the hangar's own figures), kept in the settings file for the spot light."""
+        from gui.shared.items_parameters.params import VehicleParams
+        params = VehicleParams(vehicle)
+        moving, still = params.invisibilityMovingFactor, params.invisibilityStillFactor
+        values = [moving[0], still[0], moving[1], still[1]]
+        values = [round(v / 100.0 if v > 1.5 else v, 4) for v in values]
+        camo = dict(self.cfg.get('_camo') or {})
+        key = str(vehicle.intCD)
+        if camo.get(key) != values:
+            camo[key] = values
+            self.cfg['_camo'] = camo
+            _store_value(self.root, '_camo', camo)
 
     def _threat_slice(self):
         """Seconds of a frame the threat marks may look for."""
@@ -4182,6 +4652,8 @@ class Heatmap(object):
         self.use_game_rules = True
         if not self.cache_ready:
             log('the picture folder was created in this session: the heatmap works after a restart')
+        if self.cfg.get('spot_light'):
+            self.spot.prepare(BigWorld.player())
         self.tick_cb = BigWorld.callback(IDLE_PERIOD, self._tick)
 
     def _resolution_text(self):
@@ -4221,6 +4693,7 @@ class Heatmap(object):
         self._drop_xrays()
         self.threats.drop_textures()
         self.drums = {}
+        self.spot.destroy()
         self.target = None
         self.job = None
         self.pic = self.pic_sig = self.last_key = self.cur_box = None
@@ -4286,12 +4759,34 @@ def _hook_shots():
     vehicle_module.Vehicle.showShooting = showShooting
 
 
+def _hook_hangar():
+    """The vehicle shown in the hangar: its concealment is kept for the spot light."""
+    try:
+        from CurrentVehicle import g_currentVehicle
+    except Exception:
+        log('no CurrentVehicle: the spot light takes the concealment from the vehicle type')
+        return
+
+    def changed(*args):
+        try:
+            if g_heatmap is not None and g_currentVehicle.isPresent():
+                g_heatmap.store_camo(g_currentVehicle.item)
+        except Exception:
+            if g_heatmap is not None and 'camo' not in g_heatmap.logged:
+                g_heatmap.logged.add('camo')
+                log('the concealment of the hangar vehicle could not be read',
+                    traceback.format_exc())
+
+    g_currentVehicle.onChanged += changed
+
+
 def init():
     global g_heatmap
     try:
         g_heatmap = Heatmap()
         _hook_keys()
         _hook_shots()
+        _hook_hangar()
         g_playerEvents.onAvatarReady += g_heatmap.on_avatar_ready
         g_playerEvents.onAvatarBecomeNonPlayer += g_heatmap.on_battle_end
     except Exception:

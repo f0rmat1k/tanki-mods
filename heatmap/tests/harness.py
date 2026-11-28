@@ -50,10 +50,12 @@ os.makedirs(os.path.join(ROOT, 'mods', 'configs', 'heatmap'))
 CONFIG = os.path.join(ROOT, 'mods', 'configs', 'heatmap', 'heatmap.json')
 # the file 0.1.0 wrote: its fixed resolution must not outvote the slider (and what a
 # cell costs in this test, where the collisions are Python: ten times the game's; the mark of
-# the best point is off until its own checks, the ones before count the pictures on screen)
+# the best point and the spot light are off until their own checks: the others count the
+# pictures on screen)
 with open(CONFIG, 'w') as f:
     f.write('{"alpha": 0.5, "enabled": true, "grid_h": 32, "grid_w": 48, "hold": 1.0, '
-            '"min_cell_px": 4, "slice_ms": 2.5, "margin": 0.1, "_cell_cost_us": 150, "best_point": false}')
+            '"min_cell_px": 4, "slice_ms": 2.5, "margin": 0.1, "_cell_cost_us": 150, '
+            '"best_point": false, "spot_light": false}')
 os.chdir(ROOT)
 
 
@@ -446,12 +448,17 @@ class Section(object):
 FONT = {'on': True}
 
 
+FILES = {}    # path -> bytes: more files of the game for ResMgr (a map's space.bin, .srt)
+
+
 def open_section(path):
     if path == '../paths.xml':
         return Section()
     if path == 'mods/heatmap/font.bin' and FONT['on']:
         with open(FONT_FILE, 'rb') as f:
             return Obj(asBinary=f.read())
+    if path in FILES:
+        return Obj(asBinary=FILES[path])
     return None
 
 
@@ -479,6 +486,9 @@ class KeyEvent(object):
         return self.key >= 256
 module('game', handleKeyEvent=lambda event: False)
 module('Avatar', PlayerAvatar=PlayerAvatar)
+# the vehicle shown in the hangar (CurrentVehicle.g_currentVehicle)
+HANGAR = Obj(onChanged=Event(), item=None, isPresent=lambda: HANGAR.item is not None)
+module('CurrentVehicle', g_currentVehicle=HANGAR)
 EVENTS = Obj(onAvatarReady=Event(), onAvatarBecomeNonPlayer=Event())
 module('PlayerEvents', g_playerEvents=EVENTS)
 
