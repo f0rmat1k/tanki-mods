@@ -175,6 +175,72 @@ frames(10)
 check(not g.threats.marks, 'the player dies: the marks go')
 STATE.player.isVehicleAlive = True
 frames(120)
+
+# ---- clip numbers: the shells in an enemy's drum ----
+def numbers():
+    return dict((eid, item) for eid, item in g.threats.clips.items() if item[0].visible)
+
+
+check(not numbers(), 'a gun loaded a shell at a time: no number')
+# the shooter's gun gets a drum of 4: the number stands beside the "!"
+shooter.typeDescriptor.gun.clip = (4, 2.5)
+shooter.typeDescriptor.gun.tags = frozenset(['clip'])
+relook()
+num = numbers().get(shooter.id)
+excl = g.threats.marks.get(shooter.id)
+check(num is not None and num[1] == ('drum', 4) and 'hm_clip_drum_4' in num[0].textureName
+      and excl is not None and excl[0].visible,
+      'a drum of 4: the number and the "!" both over it')
+with open(os.path.join(CACHE, num[0].textureName.split('/')[-1]), 'rb') as f:
+    open(os.path.join(OUT, 'clip_drum_4.png'), 'wb').write(f.read())
+ex, nx = excl[0], num[0]
+sbox = hm.View().box(hm.target_corners(shooter))
+left, right = ex.position[0], nx.position[0] + nx.width * 2.0 / 1920
+middle = (sbox[0] + sbox[2]) / 2.0
+check(ex.position[0] + ex.width * 2.0 / 1920 < nx.position[0]
+      and abs((left + right) / 2.0 - middle) < 0.01,
+      'side by side, not over each other, together over the middle of the vehicle')
+check(abs((ex.position[1] - ex.height * 2.0 / 1080) - (nx.position[1] - nx.height * 2.0 / 1080))
+      < 1e-6 and nx.height < ex.height, 'on one line at the bottom, the number smaller')
+# with no "!" the number alone is in the middle
+shooter.typeDescriptor.gun.shots = gun_of((50.0, False, 'ARMOR_PIERCING')).shots
+relook()
+num = numbers().get(shooter.id)
+check(threat(shooter.id) is None and num is not None
+      and abs(num[0].position[0] + num[0].width / 1920.0 - middle) < 0.01,
+      'no "!": the number alone over the middle')
+# an autoreloading gun: violet
+auto = Vehicle(63, 2, (6.0, 0.0, 36.0), math.radians(180.0))
+auto.typeDescriptor.gun = gun_of((50.0, False, 'ARMOR_PIERCING'))
+auto.typeDescriptor.gun.clip = (3, 1.5)
+auto.typeDescriptor.gun.tags = frozenset(['clip', 'autoreload'])
+ENTITIES[auto.id] = auto
+frames(60)
+num = numbers().get(auto.id)
+check(num is not None and num[1] == ('autoreload', 3) and 'hm_clip_autoreload_3' in num[0].textureName,
+      'an autoreloading gun of 3: its own color')
+with open(os.path.join(CACHE, num[0].textureName.split('/')[-1]), 'rb') as f:
+    open(os.path.join(OUT, 'clip_autoreload_3.png'), 'wb').write(f.read())
+big = hm.number_png('12', 24, (255, 255, 255))
+check(big[1] > hm.number_png('3', 24, (255, 255, 255))[1], 'two digits are wider than one')
+# the numbers without the "!", and off
+g.apply_settings({'threat_marks': False})
+frames(60)
+check(not g.threats.found and set(numbers()) == set([shooter.id, auto.id]),
+      'the "!" off: the numbers stay')
+game.handleKeyEvent(PANEL_KEY)
+check(click(('toggle', 'clip_marks')) is True and g.cfg['clip_marks'] is False
+      and saved()['clip_marks'] is False, 'the panel turns the numbers off')
+panel_png('panel_clip.png')
+game.handleKeyEvent(KeyEvent(1))
+frames(60)
+check(not numbers() and not g.threats.clips, 'both off: nothing over the enemies')
+g.apply_settings({'threat_marks': True, 'clip_marks': True})
+frames(60)
+check(set(numbers()) == set([shooter.id, auto.id]), 'on again: the numbers are back')
+del ENTITIES[auto.id]
+frames(10)
+check(auto.id not in g.threats.clips, 'an enemy that leaves takes its number along')
 shooter.alive = False
 frames(10)
 check(shooter.id not in g.threats.marks and shooter.id not in g.threats.found,

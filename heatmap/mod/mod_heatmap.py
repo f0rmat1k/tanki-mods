@@ -66,6 +66,9 @@ with premium ones. The rays go the other way, from the enemy's gun at the player
 so its real angle and what of it terrain and other vehicles hide are taken into account; the
 lower front plate does not count, and the penetrable armor has to make `threat_area` square
 meters (ThreatMarks).
+Clip numbers (`clip_marks`, on by default, a toggle in the panel): over an enemy whose gun has a
+drum, the number of shells in it, blue; violet for an autoreloading gun. It stands beside the
+"!", the two together centered over the vehicle (ThreatMarks._place).
 Known limit: the shot is a straight line from the gun (no ballistic drop).
 """
 import json
@@ -95,7 +98,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.1.0'
+__version__ = '1.2.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -138,6 +141,8 @@ DEFAULTS = {
     'threat_area': 0.5,       # square meters of open, penetrable armor it takes (the lower
                               # front plate left out)
     'threat_margin': 0.05,    # the armor must be below the penetration by this share
+    'clip_marks': True,       # over enemies with a drum, the shells in it: blue, and violet
+                              # for an autoreloading gun
     'debug': False,
 }
 
@@ -1105,7 +1110,8 @@ LEGEND = (('pen', u'пробитие'), ('marginal', u'на грани'), ('no_p
           ('ricochet', u'рикошет'), ('no_damage', u'без урона'))
 # what "defaults" in the panel puts back
 PANEL_DEFAULTS = ('enabled', 'quality') + TUNING_KEYS + ('alpha', 'hide_covered',
-                  'best_point', 'show_allies', 'show_all_visible', 'xray', 'threat_marks')
+                  'best_point', 'show_allies', 'show_all_visible', 'xray', 'threat_marks',
+                  'clip_marks')
 TRANSPARENCY_STEP = 5     # percent
 
 
@@ -1225,7 +1231,7 @@ def render_panel(cfg, res, font, measured=None):
     W, PAD, ROW = PANEL_W, P_PAD, P_ROW
     th = font.height if font is not None else 14
     width = font.width if font is not None else (lambda text: 0)
-    h = P_HEADER + 8 + ROW * 10 + P_HINT_ROW + P_FOOTER
+    h = P_HEADER + 8 + ROW * 11 + P_HINT_ROW + P_FOOTER
     c = Canvas(W, h, P_BG)
     hits = []
 
@@ -1331,6 +1337,8 @@ def render_panel(cfg, res, font, measured=None):
     hits.append(((0, y, W, y + ROW), ('cycle_xray',)))
     y += ROW
     toggle(y, 'threat_marks', u'«!» над врагами, что пробьют меня')
+    y += ROW
+    toggle(y, 'clip_marks', u'Число снарядов в барабане над врагами')
     y += ROW
 
     y += 8
@@ -2168,6 +2176,54 @@ THREAT_GAP = 4            # pixels between the top of the vehicle and the mark
 THREAT_Z = 0.98           # in front of the map and its mark
 THREAT_RGB = {'standard': (70, 235, 70), 'gold': (255, 205, 40)}
 THREAT_LEVELS = ('standard', 'gold')
+CLIP_HEIGHT = 24          # pixels: the height of the clip number on a screen 1080 lines high
+CLIP_RGB = {'drum': (90, 200, 255), 'autoreload': (215, 130, 255)}
+# 5x7 digits of the clip number, drawn so they need no font
+DIGITS = {
+    '0': ('01110', '10001', '10011', '10101', '11001', '10001', '01110'),
+    '1': ('00100', '01100', '00100', '00100', '00100', '00100', '01110'),
+    '2': ('01110', '10001', '00001', '00010', '00100', '01000', '11111'),
+    '3': ('11110', '00001', '00001', '01110', '00001', '00001', '11110'),
+    '4': ('00010', '00110', '01010', '10010', '11111', '00010', '00010'),
+    '5': ('11111', '10000', '11110', '00001', '00001', '10001', '01110'),
+    '6': ('00110', '01000', '10000', '11110', '10001', '10001', '01110'),
+    '7': ('11111', '00001', '00010', '00100', '01000', '01000', '01000'),
+    '8': ('01110', '10001', '10001', '01110', '10001', '10001', '01110'),
+    '9': ('01110', '10001', '10001', '01111', '00001', '00010', '01100'),
+}
+
+
+def number_png(text, h, rgb):
+    """A number about h pixels high in rgb, outlined dark, of blocky 5x7 digits; (png, w, h)."""
+    k = max(2, int(round(h / 8.0)))       # pixels of a digit's dot
+    o = max(1, k // 2)                    # of the outline
+    w = len(text) * 6 * k - k + 2 * o
+    hh = 7 * k + 2 * o
+    c = Canvas(w, hh, (0, 0, 0, 0))
+    for grow, rgba in ((o, (12, 12, 12, 230)), (0, tuple(rgb) + (255,))):
+        x0 = o
+        for ch in text:
+            for r, row in enumerate(DIGITS[ch]):
+                for col, bit in enumerate(row):
+                    if bit == '1':
+                        px, py = x0 + col * k, o + r * k
+                        c.rect(px - grow, py - grow, px + k + grow, py + k + grow, rgba)
+            x0 += 6 * k
+    return c.png(), w, hh
+
+
+def clip_of(vehicle):
+    """('drum' or 'autoreload', shells in the clip) of a vehicle's gun; None for a gun loaded
+    a shell at a time (vehicles.py: the 'clip' and 'autoreload' tags, gun.clip[0])."""
+    try:
+        gun = vehicle.typeDescriptor.gun
+        n = int(gun.clip[0])
+        tags = gun.tags
+    except Exception:
+        return None
+    if n <= 1:
+        return None
+    return ('autoreload' if 'autoreload' in tags else 'drum'), n
 LFP_LENGTH = 0.3          # the lower front plate: in the front share of the hull's box ...
 LFP_HEIGHT = 0.5          # ... and in its lower share
 
@@ -2255,14 +2311,19 @@ class ThreatMarks(object):
         self.job = None       # generator of the look in progress ...
         self.job_id = None    # ... at this enemy
         self.deadline = 0.0
+        self.clips = {}       # enemy id -> [GUI.Simple, (kind, shells)] of its clip number
+        self.clip_info = {}   # enemy id -> clip_of(it)
+        self.clip_tex = {}    # (kind, shells) -> (texture name, w, h)
 
     def clear(self):
-        for item in self.marks.values():
+        for item in self.marks.values() + self.clips.values():
             try:
                 GUI.delRoot(item[0])
             except Exception:
                 pass
         self.marks.clear()
+        self.clips.clear()
+        self.clip_info.clear()
         self.found.clear()
         self.tops.clear()
         self.job = self.job_id = None
@@ -2271,7 +2332,43 @@ class ThreatMarks(object):
         """The end of a battle: the folder with the pictures is emptied."""
         self.clear()
         self.tex.clear()
+        self.clip_tex.clear()
         self.size = None
+
+    def _clip_texture(self, clip):
+        """(texture name, w, h) of the number for clip (kind, shells)."""
+        got = self.clip_tex.get(clip)
+        if got is None:
+            owner = self.owner
+            sh = GUI.screenResolution()[1]
+            png, w, h = number_png(str(clip[1]), max(10, int(round(CLIP_HEIGHT * sh / 1080.0))),
+                                   CLIP_RGB[clip[0]])
+            name = 'hm_clip_%s_%d_%d.png' % (clip[0], clip[1], os.getpid())
+            with open(os.path.join(owner.cache_dir, name), 'wb') as f:
+                f.write(png)
+            tex = '%s/%s' % (owner.cache_vfs, name)
+            try:
+                ResMgr.purge(tex)
+            except Exception:
+                pass
+            got = self.clip_tex[clip] = (tex, w, h)
+        return got
+
+    @staticmethod
+    def _new_comp(tex):
+        S = GUI.Simple
+        c = S(tex)
+        c.materialFX = S.eMaterialFX.BLEND
+        c.widthMode = c.heightMode = S.eSizeMode.PIXEL
+        c.horizontalPositionMode = c.verticalPositionMode = S.ePositionMode.CLIP
+        c.horizontalAnchor = S.eHAnchor.LEFT
+        c.verticalAnchor = S.eVAnchor.TOP
+        GUI.addRoot(c)
+        try:
+            GUI.reSort()
+        except Exception:
+            pass
+        return c
 
     def _texture(self, level):
         tex = self.tex.get(level)
@@ -2314,16 +2411,23 @@ class ThreatMarks(object):
                 continue
         return out
 
-    def frame(self, player, now, budget):
-        """Put the marks over the enemies on the screen and look at them for `budget`
-        seconds; True while an enemy is on the screen."""
+    def frame(self, player, now, budget, threats=True, clips=True):
+        """Put the marks over the enemies on the screen: with `threats` the "!" (and look at
+        the enemies for `budget` seconds), with `clips` the number of shells in a drum or an
+        autoreloading clip. True while an enemy is on the screen."""
         my_id = getattr(player, 'playerVehicleID', None)
         me = BigWorld.entities.get(my_id) if my_id is not None else None
         enemies = self._enemies(player) if me is not None else {}
+        if not threats:
+            self.found.clear()
+            self.job = self.job_id = None
         for eid in list(self.found):
             if eid not in enemies:
                 del self.found[eid]
-                self.tops.pop(eid, None)
+        for d in (self.tops, self.clip_info):
+            for eid in list(d):
+                if eid not in enemies:
+                    del d[eid]
         if self.job_id is not None and self.job_id not in enemies:
             self.job = self.job_id = None
         shown = {}
@@ -2331,59 +2435,71 @@ class ThreatMarks(object):
             view = View()
             for eid, entity in enemies.items():
                 try:
+                    if eid not in self.tops:
+                        self.tops[eid] = self._top(entity)
+                    if clips and eid not in self.clip_info:
+                        self.clip_info[eid] = clip_of(entity)
                     p = entity.position
-                    at = view.point((p.x, p.y + self.tops.get(eid, 3.0), p.z))
+                    at = view.point((p.x, p.y + self.tops[eid], p.z))
                 except Exception:
                     continue
                 if at is not None and -1.0 <= at[0] <= 1.0 and -1.0 <= at[1] <= 1.0:
                     shown[eid] = at
-        for eid in list(self.marks):
+        # what each enemy on the screen gets: (threat level or None, clip or None)
+        wanted = {}
+        for eid in shown:
             f = self.found.get(eid)
-            if eid not in shown or f is None or f[0] is None:
-                if eid in enemies:
-                    self.marks[eid][0].visible = False
-                else:
-                    try:
-                        GUI.delRoot(self.marks[eid][0])
-                    except Exception:
-                        pass
-                    del self.marks[eid]
-        for eid, at in shown.items():
-            f = self.found.get(eid)
-            if f is not None and f[0] is not None:
-                self._place(eid, f[0], at)
-        if shown and budget > 0.0:
+            level = f[0] if f is not None else None
+            clip = self.clip_info.get(eid) if clips else None
+            if level is not None or clip is not None:
+                wanted[eid] = (level, clip)
+        for store, k in ((self.marks, 0), (self.clips, 1)):
+            for eid in list(store):
+                if eid not in wanted or wanted[eid][k] is None:
+                    if eid in enemies:
+                        store[eid][0].visible = False
+                    else:
+                        try:
+                            GUI.delRoot(store[eid][0])
+                        except Exception:
+                            pass
+                        del store[eid]
+        for eid, (level, clip) in wanted.items():
+            self._place(eid, level, clip, shown[eid])
+        if threats and shown and budget > 0.0:
             self._work(player, me, enemies, shown, now, budget)
         return bool(shown)
 
-    def _place(self, eid, level, at):
-        """The mark of `level` with its bottom middle THREAT_GAP pixels over clip point at."""
-        tex = self._texture(level)
-        item = self.marks.get(eid)
-        if item is None:
-            S = GUI.Simple
-            c = S(tex)
-            c.materialFX = S.eMaterialFX.BLEND
-            c.widthMode = c.heightMode = S.eSizeMode.PIXEL
-            c.horizontalPositionMode = c.verticalPositionMode = S.ePositionMode.CLIP
-            c.horizontalAnchor = S.eHAnchor.LEFT
-            c.verticalAnchor = S.eVAnchor.TOP
-            GUI.addRoot(c)
-            try:
-                GUI.reSort()
-            except Exception:
-                pass
-            item = self.marks[eid] = [c, level]
-        elif item[1] != level:
-            item[0].textureName = tex
-            item[1] = level
-        c = item[0]
-        w, h = self.size
+    @staticmethod
+    def _top(entity):
+        """Meters from the vehicle's position up to the top of its parts."""
+        return max(1.0, max(c[1] for c in target_corners(entity)) - entity.position.y)
+
+    def _place(self, eid, level, clip, at):
+        """The "!" of `level` and the number of `clip`, side by side and together centered,
+        their bottoms THREAT_GAP pixels over clip point at; either may be None."""
         sw, sh = GUI.screenResolution()[:2]
-        c.width, c.height = w, h
-        c.position = (at[0] - float(w) / sw,
-                      min(1.0, at[1] + (THREAT_GAP + h) * 2.0 / sh), THREAT_Z)
-        c.visible = True
+        parts = []
+        if level is not None:
+            tex = self._texture(level)
+            parts.append((self.marks, level, tex) + self.size)
+        if clip is not None:
+            parts.append((self.clips,) + (clip,) + self._clip_texture(clip))
+        gap = THREAT_GAP * sh / 1080.0
+        total = sum(p[3] for p in parts) + gap * (len(parts) - 1)
+        x = at[0] * sw * 0.5 - total * 0.5      # pixels from the middle of the screen
+        for store, what, tex, w, h in parts:
+            item = store.get(eid)
+            if item is None:
+                item = store[eid] = [self._new_comp(tex), what]
+            elif item[1] != what:
+                item[0].textureName = tex
+                item[1] = what
+            c = item[0]
+            c.width, c.height = w, h
+            c.position = (x * 2.0 / sw, min(1.0, at[1] + (THREAT_GAP + h) * 2.0 / sh), THREAT_Z)
+            c.visible = True
+            x += w + gap
 
     def _due(self, shown, now):
         """The enemy on the screen looked at longest ago, if that is THREAT_PERIOD ago."""
@@ -3630,19 +3746,19 @@ class Heatmap(object):
         """One frame of work; returns the delay to the next one."""
         cfg = self.cfg
         player = BigWorld.player()
-        threats = self._threats_on(player)
-        if not threats:
+        threats, clips = self._marks_on(player)
+        if not (threats or clips):
             self.threats.clear()
         if not cfg['enabled'] or not self.cache_ready or not self._can_aim(player):
             self._drop()
             self._drop_secondaries()
             self._drop_xrays()
-            if threats:
+            if threats or clips:
                 # the marks do without the heatmap
                 self.frame_no += 1
                 self._primary_seen = None
-                if self.threats.frame(player, BigWorld.time(),
-                                      self._threat_slice()):
+                if self.threats.frame(player, BigWorld.time(), self._threat_slice(),
+                                      threats, clips):
                     return 0.0
             return OFF_PERIOD
         now = BigWorld.time()
@@ -3748,22 +3864,25 @@ class Heatmap(object):
             xray_active = self._frame_xrays(player, now)
         elif self.xrays:
             self._drop_xrays()
-        # "!" over the enemies that can penetrate the player
-        threat_active = threats and self.threats.frame(player, now,
-                                                       self._threat_slice())
+        # "!" over the enemies that can penetrate the player, the shells in their drums
+        threat_active = (threats or clips) and self.threats.frame(
+            player, now, self._threat_slice(), threats, clips)
         if target is not None or sec_active or xray_active or threat_active:
             return 0.0
         return IDLE_PERIOD
 
-    def _threats_on(self, player):
-        """Whether the threat marks are drawn: on in the settings, the player alive in battle
-        and the interface shown."""
-        if not self.cfg.get('threat_marks') or not self.cache_ready:
-            return False
+    def _marks_on(self, player):
+        """(threat marks, clip numbers): whether each is drawn: on in the settings, the
+        player alive in battle and the interface shown."""
+        threats, clips = bool(self.cfg.get('threat_marks')), bool(self.cfg.get('clip_marks'))
+        if not (threats or clips) or not self.cache_ready:
+            return False, False
         if not isinstance(player, PlayerAvatar) or not getattr(player, 'isVehicleAlive', False):
-            return False
+            return False, False
         handler = getattr(player, 'inputHandler', None)
-        return handler is not None and bool(getattr(handler, 'isGuiVisible', True))
+        if handler is None or not getattr(handler, 'isGuiVisible', True):
+            return False, False
+        return threats, clips
 
     def _threat_slice(self):
         """Seconds of a frame the threat marks may look for."""
