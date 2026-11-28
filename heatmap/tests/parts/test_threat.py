@@ -66,9 +66,15 @@ check(mark_item is not None and mark_item[0].visible and mark_item[1] == 'standa
 tm = mark_item[0]
 sbox = hm.View().box(hm.target_corners(shooter))
 check(abs(tm.position[0] + tm.width / 1920.0 - (sbox[0] + sbox[2]) / 2.0) < 0.05
-      and tm.position[1] - tm.height * 2.0 / 1080.0 >= sbox[3] - 1e-6
-      and tm.position[1] - tm.height * 2.0 / 1080.0 < sbox[3] + 0.08,
-      'it stands over the middle of the vehicle, just above it')
+      and tm.position[1] - tm.height * 2.0 / 1080.0 >= sbox[3] + 75 * 2.0 / 1080 - 1e-6
+      and tm.position[1] - tm.height * 2.0 / 1080.0 < sbox[3] + 75 * 2.0 / 1080 + 0.08,
+      'it stands over the middle of the vehicle, 75 px above it (over the marker of the game)')
+g.apply_settings({'marks_raise': 0})
+frames(30)
+tm = g.threats.marks[shooter.id][0]
+check(tm.position[1] - tm.height * 2.0 / 1080.0 < sbox[3] + 0.08, 'marks_raise 0: right over it')
+g.apply_settings({'marks_raise': 75})
+frames(30)
 with open(os.path.join(CACHE, g.threats.tex['standard'].split('/')[-1]), 'rb') as f:
     open(os.path.join(OUT, 'threat_standard.png'), 'wb').write(f.read())
 # nothing moves: the answer stands without new rays

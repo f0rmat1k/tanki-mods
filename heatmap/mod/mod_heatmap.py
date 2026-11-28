@@ -104,7 +104,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.4.1'
+__version__ = '1.4.2'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -149,6 +149,8 @@ DEFAULTS = {
     'threat_margin': 0.05,    # the armor must be below the penetration by this share
     'clip_marks': True,       # over enemies with a drum, the shells left in it: blue, and
                               # violet for an autoreloading gun; pale when it is a guess
+    'marks_raise': 75,        # pixels (on a screen 1080 lines high) the "!" and the drum number
+                              # stand over the top of the vehicle: above the game's marker
     'spot_light': True,       # a light over the ammo panel: would a shot now get you spotted
     'spot_view_min': 1.0,     # the enemies' view range, times the base of their turret: the
     'spot_view_max': 1.3,     # least (red: spotted even so) and the most (green: not even so)
@@ -2576,7 +2578,7 @@ class ThreatMarks(object):
 
     def _place(self, eid, level, clip, at):
         """The "!" of `level` and the number of `clip`, side by side and together centered,
-        their bottoms THREAT_GAP pixels over clip point at; either may be None."""
+        their bottoms THREAT_GAP + `marks_raise` pixels over clip point at; either may be None."""
         sw, sh = GUI.screenResolution()[:2]
         parts = []
         if level is not None:
@@ -2585,6 +2587,12 @@ class ThreatMarks(object):
         if clip is not None:
             parts.append((self.clips,) + (clip,) + self._clip_texture(clip))
         gap = THREAT_GAP * sh / 1080.0
+        # over the game's marker of the vehicle (name, health, type icon), not under it
+        try:
+            raise_px = min(max(float(self.owner.cfg['marks_raise']), 0.0), 1000.0)
+        except (KeyError, TypeError, ValueError):
+            raise_px = DEFAULTS['marks_raise']
+        lift = (THREAT_GAP + raise_px) * sh / 1080.0
         total = sum(p[3] for p in parts) + gap * (len(parts) - 1)
         x = at[0] * sw * 0.5 - total * 0.5      # pixels from the middle of the screen
         for store, what, tex, w, h in parts:
@@ -2596,7 +2604,7 @@ class ThreatMarks(object):
                 item[1] = what
             c = item[0]
             c.width, c.height = w, h
-            c.position = (x * 2.0 / sw, min(1.0, at[1] + (THREAT_GAP + h) * 2.0 / sh), THREAT_Z)
+            c.position = (x * 2.0 / sw, min(1.0, at[1] + (lift + h) * 2.0 / sh), THREAT_Z)
             c.visible = True
             x += w + gap
 
