@@ -53,16 +53,16 @@
       "version": "0.3.0"
     },
     "heatmap": {
-      "description": "В бою поверх танка под прицелом — цветная сетка: где ваш снаряд пробивает, где на грани, где нет и где рикошет. Над врагами, которые сейчас пробивают вас, — «!»: зелёный — обычным снарядом, жёлтый — только голдой. Ctrl+Shift+G — настройки, Ctrl+Shift+H — вкл/выкл",
+      "description": "В бою поверх танка под прицелом — цветная сетка: где ваш снаряд пробивает, где на грани, где нет и где рикошет. Над врагами, которые сейчас пробивают вас, — «!»: зелёный — обычным снарядом, жёлтый — только голдой. Над барабанными — число снарядов в барабане (фиолетовое — у дозарядки). Ctrl+Shift+G — настройки, Ctrl+Shift+H — вкл/выкл",
       "dirs": [
         "res_mods/{client}/mods/heatmap_cache"
       ],
-      "file": "heatmap_1.1.0.mtmod",
+      "file": "heatmap_1.2.0.mtmod",
       "name": "Тепловая карта пробития",
-      "sha256": "ff5425d7def62f359327a6c9133bbc105c8ebfc0cee5429efb5b3defb31a03af",
-      "size": 169826,
-      "url": "https://github.com/f0rmat1k/tanki-mods/releases/download/heatmap-v1.1.0/heatmap_1.1.0.mtmod",
-      "version": "1.1.0"
+      "sha256": "f33f897c13e766caeee58eb26bc3bfcbb442a56a1f197be52b632fa5672fb975",
+      "size": 175003,
+      "url": "https://github.com/f0rmat1k/tanki-mods/releases/download/heatmap-v1.2.0/heatmap_1.2.0.mtmod",
+      "version": "1.2.0"
     },
     "nearyou_ranks": {
       "description": "Ранг и сложность танка из тир-листа Near_You в карусели ангара; фильтр в поиске: #S, #A+, #лёгкий",
