@@ -193,6 +193,16 @@ check(not g.spot.comp.visible, 'the player dies: no light')
 STATE.player.isVehicleAlive = True
 ENTITIES[spotter.id] = spotter
 
+# ---- one budget a frame: the light and the marks get what the heatmap left ----
+now_c = time.clock()
+check(g._left(now_c - 0.001, hm.SPOT_FLOOR, hm.SPOT_SLICE) == hm.SPOT_FLOOR
+      and g._left(now_c - 0.001, hm.THREAT_FLOOR, 0.0015) == hm.THREAT_FLOOR,
+      'the heatmap used the frame up: the light and the marks get their least')
+check(g._left(now_c + 0.01, hm.SPOT_FLOOR, hm.SPOT_SLICE) == hm.SPOT_SLICE,
+      'it left plenty: they get their most')
+left = g._left(time.clock() + 0.0005, hm.SPOT_FLOOR, hm.SPOT_SLICE)
+check(hm.SPOT_FLOOR < left < 0.0005, 'in between: what is left (%.2f ms)' % (left * 1e3))
+
 # ---- a real map of the game: reading it, and what a look there costs ----
 PKG = os.path.join(TESTS_DIR, '..', '..', '..', 'res', 'packages', '05_prohorovka_bin.pkg')
 if os.path.isfile(PKG):

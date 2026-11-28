@@ -12,6 +12,22 @@ other = Vehicle(30, 2, (-12.0, 0.0, 22.0), 0.0)
 ENTITIES[other.id] = other
 frames(30)
 check(g.target is enemy, 'of two, the one nearer the crosshair keeps it')
+# choosing it every frame does not lay out the parts of every vehicle every frame: their rough
+# boxes are kept, only the chosen one is measured precisely
+real_corners, laid = hm.target_corners, []
+
+
+def counted_corners(entity):
+    laid.append(entity.id)
+    return real_corners(entity)
+
+
+hm.target_corners = counted_corners
+frames(100)
+hm.target_corners = real_corners
+check(laid.count(other.id) <= 2 and laid.count(enemy.id) >= 90,
+      'nothing aimed: the other vehicle is laid out %d times in 100 frames, the chosen one %d'
+      % (laid.count(other.id), laid.count(enemy.id)))
 start_cam = STATE.cam
 STATE.cam = look_at((0.0, 6.0, -12.0), (-12.0, 1.5, 22.0))
 frames(30)
@@ -69,6 +85,54 @@ check(rows_hit[0] <= 1 and rows_hit[-1] >= gh - 2 and cols_hit[0] <= 1 and cols_
       % (rows_hit[0], rows_hit[-1], gh, cols_hit[0], cols_hit[-1], gw))
 png = [f for f in os.listdir(CACHE) if f.endswith('.png')]
 check(len(png) == min(3, len(PUBLISHED)), 'a PNG per picture in the cache, the last three kept')
+
+
+def png_pixels(data):
+    """(IHDR, the pixel rows) of a PNG."""
+    import zlib as _z
+    p, idat, ihdr = 8, b'', None
+    while p < len(data):
+        n = struct.unpack('>I', data[p:p + 4])[0]
+        tag, body = data[p + 4:p + 8], data[p + 8:p + 8 + n]
+        if tag == b'IHDR':
+            ihdr = body
+        elif tag == b'IDAT':
+            idat += body
+        p += 12 + n
+    return ihdr, _z.decompress(idat)
+
+
+import struct  # noqa: E402
+check(PNGS and all(png_pixels(a) == png_pixels(b) for a, b in PNGS),
+      'the maps encoded a slice at a time are the same pictures (%d)' % len(PNGS))
+
+
+def sorted_spiral(gw, gh):
+    """The order the mod used to sort the cells into."""
+    ci, cj = gw >> 1, gh >> 1
+    return [k for _, k in sorted((max(abs(k % gw - ci), abs(k // gw - cj)), k)
+                                 for k in xrange(gw * gh))]
+
+
+sizes = [(1, 1), (1, 7), (9, 1), (2, 2), (5, 4), (8, 3), (37, 20), (64, 48), (101, 47)]
+check(all(list(hm._spiral_order(w, h)) == sorted_spiral(w, h) for w, h in sizes),
+      'the cells come in the same order as sorted, on grids of every shape')
+t0 = time.clock()
+first = next(hm._spiral_order(1024, 768))
+t_first = time.clock() - t0
+t0 = time.clock()
+sorted_spiral(300, 200)
+t_sorted = time.clock() - t0
+print('     the first cell of a 1024x768 grid: %.3f ms; sorting 300x200 took %.1f ms'
+      % (t_first * 1e3, t_sorted * 1e3))
+check(t_first < 0.001, 'a pass starts at once on any grid')
+big_codes = bytearray(b'\x01\x02\x03\x00' * (1024 * 768 // 4))
+steps, out = 0, []
+for _ in hm.png_steps(big_codes, 1024, 768, g.palette, out):
+    steps += 1
+check(steps == 768 // hm.PNG_ROWS and png_pixels(out[0]) ==
+      png_pixels(hm._png_from_codes(big_codes, 1024, 768, g.palette)),
+      'a 1024x768 map is encoded in %d steps, the same picture' % steps)
 shutil.copy(os.path.join(CACHE, g.files[-1]), os.path.join(OUT, 'ap.png'))
 shutil.copy(os.path.join(CACHE, g.files[0]), os.path.join(OUT, 'ap_fast.png'))
 game_codes = codes

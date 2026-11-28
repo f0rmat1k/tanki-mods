@@ -610,12 +610,17 @@ def track_pass(*args):
     return orig_pass(*args)
 
 
-def publish(target, codes, gw, gh, rect, box, mark=None):
+def publish(target, codes, gw, gh, rect, box, mark=None, png=None):
     entry = (bytes(codes), gw, gh, rect, box)
     PUBLISHED.append(entry)
     ALL.append(entry)
     FINE[id(entry)] = ('fast' if not g.job_fine else 'fine' if JOB_FULL[0] else 'refine')
-    orig_publish(target, codes, gw, gh, rect, box, mark)
+    if png is not None:
+        PNGS.append((png, hm._png_from_codes(codes, gw, gh, g.palette)))
+    orig_publish(target, codes, gw, gh, rect, box, mark, png)
+
+
+PNGS = []     # (the picture encoded a slice at a time, the same encoded at once)
 
 
 ALL, FINE = [], {}     # every pass published, and its kind: fast / refine / fine

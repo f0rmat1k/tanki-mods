@@ -104,7 +104,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.4.2'
+__version__ = '1.5.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -220,6 +220,8 @@ REFINE_STEP = 4.0             # each refining pass casts this many times the cel
 PART_GROW = 0.3               # meters the part outlines are widened by (Footprint)
 OCCLUDER_REACH = 10.0         # meters from the camera-target line a vehicle may hide it from
 WALL_PERIOD = 0.15            # seconds an enemy's "behind a wall" answer is kept (xray)
+ROUGH_PERIOD = 2.0            # seconds a vehicle's box in its own frame is kept (_rough_box)
+PROFILE_PERIOD = 5.0          # debug: seconds between two lines on what the frames took
 # a still scene gets a new fine pass when its place on the screen changed this much
 REFRESH_SIZE = 0.05           # share of the box's width or height
 REFRESH_SHIFT = 0.25          # clip units (the screen is 2 wide) the box moved
@@ -244,29 +246,25 @@ MAX_HIT_ANGLE = math.pi / 2.0 - 1e-05
 
 # ---- grid optimizations ----
 
-_spiral_cache = {}
-
-
 def _spiral_order(gw, gh):
-    """Cell indices from the grid center outward (Chebyshev distance rings).
-
-    The result is cached by (gw, gh) so the sort runs once per grid size.
-    """
-    key = (gw, gh)
-    order = _spiral_cache.get(key)
-    if order is not None:
-        return order
+    """Cell indices from the grid center outward (Chebyshev distance rings), each ring in row
+    order: the order sorting the cells by (ring, index) gives, made on the go. No list and no
+    sort: a pass may begin on a grid of any size without a long first frame (sorting the cells
+    of a big grid took tens of milliseconds, and the grid size changes from pass to pass)."""
     ci, cj = gw >> 1, gh >> 1
-    n = gw * gh
-    buf = [0] * n
-    for k in xrange(n):
-        i = k % gw
-        j = k // gw
-        buf[k] = (max(abs(i - ci), abs(j - cj)), k)
-    buf.sort()
-    order = [t[1] for t in buf]
-    _spiral_cache[key] = order
-    return order
+    for r in xrange(max(ci, gw - 1 - ci, cj, gh - 1 - cj) + 1):
+        i0, i1 = max(0, ci - r), min(gw - 1, ci + r)
+        left, right = ci - r >= 0, r > 0 and ci + r <= gw - 1
+        for j in xrange(max(0, cj - r), min(gh - 1, cj + r) + 1):
+            row = j * gw
+            if j == cj - r or j == cj + r:
+                for i in xrange(i0, i1 + 1):
+                    yield row + i
+            else:
+                if left:
+                    yield row + ci - r
+                if right:
+                    yield row + ci + r
 
 
 # the port of the game's shell rules, used when its own functions cannot be called:
@@ -518,6 +516,30 @@ def png_rgba(w, h, rows):
     raw = b''.join([b'\x00' + r for r in rows])
     return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)) +
             chunk(b'IDAT', zlib.compress(raw, 1)) + chunk(b'IEND', b''))
+
+
+PNG_ROWS = 16             # rows of a picture encoded between two looks at the clock
+
+
+def png_steps(codes, gw, gh, palette, out):
+    """_png_from_codes in steps of PNG_ROWS rows, a yield after each, the PNG appended to out
+    at the end: a big map (1024x768 takes some 25 ms) is encoded over several frames."""
+    pick = palette.__getitem__
+    z = zlib.compressobj(1)
+    parts = []
+    for j0 in xrange(0, gh, PNG_ROWS):
+        raw = b''.join([b'\x00' + b''.join(map(pick, codes[j * gw:(j + 1) * gw]))
+                        for j in xrange(j0, min(gh, j0 + PNG_ROWS))])
+        parts.append(z.compress(raw))
+        yield
+    parts.append(z.flush())
+
+    def chunk(tag, body):
+        return (struct.pack('>I', len(body)) + tag + body +
+                struct.pack('>I', zlib.crc32(tag + body) & 0xFFFFFFFF))
+    out.append(b'\x89PNG\r\n\x1a\n' +
+               chunk(b'IHDR', struct.pack('>IIBBBBB', gw, gh, 8, 6, 0, 0, 0)) +
+               chunk(b'IDAT', b''.join(parts)) + chunk(b'IEND', b''))
 
 
 def _png_from_codes(codes, gw, gh, palette):
@@ -1708,14 +1730,16 @@ class SecondaryOverlay(object):
         GUI.addRoot(c)
         return c
 
-    def _publish(self, target, codes, gw, gh, rect, box):
+    def _publish(self, target, codes, gw, gh, rect, box, png=None):
         if not any(codes):
             self.pic = None
             self._hide()
             return
         sig = (gw, gh, bytes(codes))
         if sig != self.pic_sig or self.comp is None:
-            self._component(self._write_png(_png_from_codes(codes, gw, gh, self.owner.palette)))
+            if png is None:
+                png = _png_from_codes(codes, gw, gh, self.owner.palette)
+            self._component(self._write_png(png))
             self.pic_sig = sig
         self.pic = (target.id, rect, box)
         self._place(self.cur_box or box)
@@ -1953,7 +1977,14 @@ class SecondaryOverlay(object):
                     else:
                         drift = None
 
-        self._publish(target, codes, gw, gh, (left, top, gw * cw, gh * ch), box)
+        png = None
+        if any(codes) and ((gw, gh, bytes(codes)) != self.pic_sig or self.comp is None):
+            out = []
+            for _ in png_steps(codes, gw, gh, owner.palette, out):
+                if time.clock() > self.deadline:
+                    yield
+            png = out[0]
+        self._publish(target, codes, gw, gh, (left, top, gw * cw, gh * ch), box, png)
         self.last_key = done
 
 
@@ -2187,7 +2218,8 @@ THREAT_STILL = 0.15       # meters the enemy gun or a corner of the player's par
                           # before a look is cast again (until then the last answer stands) ...
 THREAT_RECAST = 2.0       # ... but not for longer than this, seconds: other vehicles move
 THREAT_SLICE_SHARE = 0.3  # share of the frame's time slice the looks get ...
-THREAT_MAX_SLICE = 0.0015  # ... but no more than this, seconds
+THREAT_MAX_SLICE = 0.0015  # ... but no more than this, seconds; they get what the heatmap left
+THREAT_FLOOR = 0.00015    # of the frame's time (Heatmap._left), and at least this
 THREAT_HEIGHT = 34        # pixels: the height of the mark on a screen 1080 lines high
 THREAT_GAP = 4            # pixels between the top of the vehicle and the mark
 THREAT_Z = 0.98           # in front of the map and its mark
@@ -2511,13 +2543,17 @@ class ThreatMarks(object):
                 continue
         return out
 
-    def frame(self, player, now, budget, threats=True, clips=True):
+    def frame(self, player, now, budget, threats=True, clips=True, enemies=None):
         """Put the marks over the enemies on the screen: with `threats` the "!" (and look at
         the enemies for `budget` seconds), with `clips` the number of shells in a drum or an
-        autoreloading clip. True while an enemy is on the screen."""
+        autoreloading clip. enemies: _enemies(player) if it was found this frame already.
+        True while an enemy is on the screen."""
         my_id = getattr(player, 'playerVehicleID', None)
         me = BigWorld.entities.get(my_id) if my_id is not None else None
-        enemies = self._enemies(player) if me is not None else {}
+        if me is None:
+            enemies = {}
+        elif enemies is None:
+            enemies = self._enemies(player)
         if not threats:
             self.found.clear()
             self.job = self.job_id = None
@@ -2599,11 +2635,12 @@ class ThreatMarks(object):
             item = store.get(eid)
             if item is None:
                 item = store[eid] = [self._new_comp(tex), what]
+                item[0].width, item[0].height = w, h
             elif item[1] != what:
                 item[0].textureName = tex
+                item[0].width, item[0].height = w, h
                 item[1] = what
             c = item[0]
-            c.width, c.height = w, h
             c.position = (x * 2.0 / sw, min(1.0, at[1] + (lift + h) * 2.0 / sh), THREAT_Z)
             c.visible = True
             x += w + gap
@@ -2879,7 +2916,8 @@ VIS_MIN, VIS_MAX = 50.0, 445.0   # constants.VISIBILITY: always seen nearer, nev
 SPOT_PERIOD = 0.25        # seconds between two looks at one enemy ...
 SPOT_RECAST = 1.0         # ... but rays only if it or the player moved, or after this long
 SPOT_STILL = 0.3          # meters the enemy's eye or a point of the player may move meanwhile
-SPOT_SLICE = 0.0008       # most seconds of looks a frame
+SPOT_SLICE = 0.0008       # most seconds of looks a frame: what the rest left of the frame's
+SPOT_FLOOR = 0.0001       # time, and at least this (Heatmap._left)
 SPOT_BUSH_RULE = 15.0     # meters: leaves this near the player do not hide a vehicle that fires
 SPOT_SPEED = 1.0          # meters a second above which the player counts as moving
 SPOT_CELL = 16.0          # meters: the grid the trees and bushes are filed in
@@ -3104,6 +3142,7 @@ class SpotLight(object):
         self.comp = None
         self.tex = {}             # level or None -> (texture, w, h)
         self.lit = _MISSING       # what the light shows now
+        self.placed = None        # (lit, screen, place) the picture was last put for
 
     def prepare(self, player):
         """At the start of a battle: the trees and bushes of the map, once a map."""
@@ -3140,6 +3179,7 @@ class SpotLight(object):
         if self.comp is not None:
             self.comp.visible = False
         self.lit = _MISSING
+        self.placed = None
 
     def destroy(self):
         """The end of a battle: the folder with the pictures is emptied."""
@@ -3152,6 +3192,7 @@ class SpotLight(object):
         self.found.clear()
         self.tex.clear()
         self.lit = _MISSING
+        self.placed = None
 
     def _setting(self, key, lowest, highest):
         try:
@@ -3196,8 +3237,8 @@ class SpotLight(object):
             out.append((p.x, p.y, p.z))
         return out
 
-    def frame(self, player, now, enemies):
-        """Look at the enemies (ThreatMarks._enemies) for SPOT_SLICE and show the light."""
+    def frame(self, player, now, enemies, budget=SPOT_SLICE):
+        """Look at the enemies (ThreatMarks._enemies) for `budget` seconds and show the light."""
         self.prepare(player)      # turned on during a battle: the map is read now
         my_id = getattr(player, 'playerVehicleID', None)
         me = BigWorld.entities.get(my_id) if my_id is not None else None
@@ -3205,12 +3246,12 @@ class SpotLight(object):
             if eid not in enemies:
                 del self.found[eid]
         if me is not None and enemies:
-            self._work(player, me, enemies, now)
+            self._work(player, me, enemies, now, budget)
         levels = [f[0] for f in self.found.values()]
         self._show(max(levels) if levels else None)
 
-    def _work(self, player, me, enemies, now):
-        deadline = time.clock() + SPOT_SLICE
+    def _work(self, player, me, enemies, now, budget):
+        deadline = time.clock() + budget
         points = None
         camo = view_min = view_max = bush = None
         due = sorted(enemies, key=lambda eid: self.found[eid][1] if eid in self.found else -1e9)
@@ -3272,6 +3313,9 @@ class SpotLight(object):
         """The light with level `lit` on (None: all off), where the settings put it."""
         owner = self.owner
         sw, sh = GUI.screenResolution()[:2]
+        place = (lit, sw, sh, owner.cfg.get('spot_light_x'), owner.cfg.get('spot_light_y'))
+        if place == self.placed:
+            return        # as it is on the screen already: no calls into the engine
         got = self.tex.get(lit)
         if got is None:
             png, w, h = light_png(max(8, int(round(LIGHT_LAMP * sh / 1080.0))), lit)
@@ -3297,6 +3341,7 @@ class SpotLight(object):
         c.width, c.height = w, h
         c.position = (x / sw * 2.0 - 1.0, 1.0 - (bottom - h) / sh * 2.0, LIGHT_Z)
         c.visible = True
+        self.placed = place
 
 
 # ---- the mod ----
@@ -3367,6 +3412,8 @@ class Heatmap(object):
         self._scan = {}             # targets on the screen, found once a frame (_on_screen)
         self._scan_no = -1
         self._walls = {}            # entity id -> (time, behind a wall?)
+        self._rough = {}            # entity id -> (time, lo, hi): its box in its own frame
+        self.prof = None            # debug: [since, frames, seconds per part, most a frame]
         self.threats = ThreatMarks(self)
         self.drums = {}             # enemy id -> Drum (None: no clip) for the battle
         self.spot = SpotLight(self)
@@ -3486,16 +3533,23 @@ class Heatmap(object):
         GUI.addRoot(c)
         return c
 
-    def _publish(self, target, codes, gw, gh, rect, box, mark=None):
+    def _needs_png(self, codes, gw, gh):
+        """The grid differs from the picture on the screen: it is to be encoded."""
+        return any(codes) and ((gw, gh, bytes(codes), id(self.palette)) != self.pic_sig
+                               or self.comp is None)
+
+    def _publish(self, target, codes, gw, gh, rect, box, mark=None, png=None):
         """Show a finished grid; rect is its place in clip coordinates when the pass began,
-        mark the point to aim at, in the same coordinates."""
+        mark the point to aim at, in the same coordinates; png: the grid encoded already."""
         if not any(codes):
             self.pic = None
             self._hide()
             return
         sig = (gw, gh, bytes(codes), id(self.palette))
         if sig != self.pic_sig or self.comp is None:
-            self._component(self._write_png(_png_from_codes(codes, gw, gh, self.palette)))
+            if png is None:
+                png = _png_from_codes(codes, gw, gh, self.palette)
+            self._component(self._write_png(png))
             self.pic_sig = sig
         self.pic = (target.id, rect, box, mark)
         self._place(self.cur_box or box)
@@ -3747,22 +3801,61 @@ class Heatmap(object):
             wall = self._walls[eid] = (now, _is_behind_wall(entity, view))
         return wall[1]
 
+    def _rough_box(self, entity, view, now):
+        """The vehicle's box on the screen from one box around all its parts in its own
+        frame, found again every ROUGH_PERIOD: 8 corners a frame where target_corners takes 32
+        and some 80 calls into the engine. For choosing the vehicle nearest the crosshair, which
+        happens every frame nothing is aimed at; the map itself is laid out on the precise
+        parts (Heatmap._frame)."""
+        got = self._rough.get(entity.id)
+        if got is None or not 0.0 <= now - got[0] < ROUGH_PERIOD:
+            inv = Math.Matrix(entity.matrix)
+            inv.invert()
+            V3 = Math.Vector3
+            pts = [inv.applyPoint(V3(c[0], c[1], c[2])) for c in target_corners(entity)]
+            got = self._rough[entity.id] = (
+                now, (min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)),
+                (max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+        out = []
+        _box_corners(Math.Matrix(entity.matrix), got[1], got[2], out)
+        return view.box(out)
+
     def _nearest_seen(self, player, now):
         """The vehicle on the screen nearest the crosshair, not behind a wall; the one chosen
         before is kept unless another is clearly nearer."""
-        scan = self._on_screen(player)
+        view = None
+        seen = {}
+        try:
+            entities = BigWorld.entities.values()
+        except Exception:
+            entities = []
+        for entity in entities:
+            try:
+                if not self._is_target(entity, player):
+                    continue
+                if view is None:
+                    view = View()
+                box = self._rough_box(entity, view, now)
+                if box is None or box[2] < -1.0 or box[0] > 1.0 or box[3] < -1.0 or box[1] > 1.0:
+                    continue
+                seen[entity.id] = (entity, box)
+            except Exception:
+                continue   # a vehicle that is just leaving the world
+        for eid in list(self._rough):
+            if eid not in seen:
+                del self._rough[eid]
         best, best_off = None, None
-        for eid, (entity, corners, box, view) in scan.items():
+        for eid, (entity, box) in seen.items():
             if self._behind_wall(eid, entity, view, now):
                 continue
             off = self._off_crosshair(box)
             if best_off is None or off < best_off:
                 best, best_off = entity, off
         cur = self.target
-        if best is not None and cur is not None and cur is not best and cur.id in scan:
-            cur_off = self._off_crosshair(scan[cur.id][2])
+        if best is not None and cur is not None and cur is not best and cur.id in seen:
+            cur_off = self._off_crosshair(seen[cur.id][1])
             if (cur_off[0] <= best_off[0] + FOCUS_STICKY and
-                    not self._behind_wall(cur.id, cur, scan[cur.id][3], now)):
+                    not self._behind_wall(cur.id, cur, view, now)):
                 return cur
         return best
 
@@ -4241,7 +4334,18 @@ class Heatmap(object):
             mark = self._marked(found[0], box, (left, top, cw, ch))
             self.mark_disp = aim[0]
             self.grid = (codes, gw, gh, left, top, cw, ch, box, aim[1])
-        self._publish(target, codes, gw, gh, (left, top, gw * cw, gh * ch), box, mark)
+        # the picture, encoded a slice at a time like the rays
+        png = None
+        if self._needs_png(codes, gw, gh):
+            out = []
+            for _ in png_steps(codes, gw, gh, self.palette, out):
+                if clock() > self.deadline:
+                    work += clock() - slice_start
+                    yield
+                    slice_start = clock()
+                    frames += 1
+            png = out[0]
+        self._publish(target, codes, gw, gh, (left, top, gw * cw, gh * ch), box, mark, png)
         took = max(BigWorld.time() - self.pass_start, 1e-3)
         self.last_key = done + (took,)
         self.passes += 1
@@ -4281,26 +4385,34 @@ class Heatmap(object):
         """One frame of work; returns the delay to the next one."""
         cfg = self.cfg
         player = BigWorld.player()
+        # all the work of a frame shares one budget: the heatmap first, as before; the marks
+        # and the light get what it left, and a little at least (_left)
+        frame_start = time.clock()
+        frame_end = frame_start + self._slice()
         threats, clips = self._marks_on(player)
         if not (threats or clips):
             self.threats.clear()
         spot = self._spot_on(player)
-        if spot:
-            self.spot.frame(player, BigWorld.time(), ThreatMarks._enemies(player))
-        else:
+        if not spot:
             self.spot.clear()
+        enemies = ThreatMarks._enemies(player) if threats or clips or spot else None
         if not cfg['enabled'] or not self.cache_ready or not self._can_aim(player):
             self._drop()
             self._drop_secondaries()
             self._drop_xrays()
+            active = False
             if threats or clips:
                 # the marks do without the heatmap
                 self.frame_no += 1
                 self._primary_seen = None
-                if self.threats.frame(player, BigWorld.time(), self._threat_slice(),
-                                      threats, clips):
-                    return 0.0
-            return OFF_PERIOD
+                active = self.threats.frame(
+                    player, BigWorld.time(),
+                    self._left(frame_end, THREAT_FLOOR, self._threat_slice()),
+                    threats, clips, enemies)
+            if spot:
+                self.spot.frame(player, BigWorld.time(), enemies,
+                                self._left(frame_end, SPOT_FLOOR, SPOT_SLICE))
+            return 0.0 if active else OFF_PERIOD
         now = BigWorld.time()
         if self.last_frame is not None and 0.0 < now - self.last_frame < 0.25:
             dt = now - self.last_frame
@@ -4392,6 +4504,7 @@ class Heatmap(object):
                         self.use_game_rules = False
                         log('pass failed with the game rules, using their port',
                             traceback.format_exc())
+        t_heat = time.clock()
         # secondary overlays for all visible enemies
         sec_active = False
         if cfg.get('show_all_visible'):
@@ -4404,9 +4517,17 @@ class Heatmap(object):
             xray_active = self._frame_xrays(player, now)
         elif self.xrays:
             self._drop_xrays()
+        t_maps = time.clock()
         # "!" over the enemies that can penetrate the player, the shells in their drums
         threat_active = (threats or clips) and self.threats.frame(
-            player, now, self._threat_slice(), threats, clips)
+            player, now, self._left(frame_end, THREAT_FLOOR, self._threat_slice()),
+            threats, clips, enemies)
+        t_marks = time.clock()
+        # the light: would a shot now get the player spotted
+        if spot:
+            self.spot.frame(player, now, enemies, self._left(frame_end, SPOT_FLOOR, SPOT_SLICE))
+        if cfg['debug']:
+            self._profile(now, (frame_start, t_heat, t_maps, t_marks, time.clock()))
         if target is not None or sec_active or xray_active or threat_active:
             return 0.0
         return IDLE_PERIOD
@@ -4448,6 +4569,33 @@ class Heatmap(object):
             camo[key] = values
             self.cfg['_camo'] = camo
             _store_value(self.root, '_camo', camo)
+
+    def _profile(self, now, marks):
+        """debug: what the parts of the frames took (marks: time.clock() at the start, after
+        the heatmap, the other maps, the marks and the light), a line every PROFILE_PERIOD."""
+        p = self.prof
+        if p is None or not 0.0 <= now - p[0] < PROFILE_PERIOD * 3:
+            p = self.prof = [now, 0, [0.0] * 4, 0.0, [0.0] * 4]
+        p[1] += 1
+        for i in xrange(4):
+            part = marks[i + 1] - marks[i]
+            p[2][i] += part
+            p[4][i] = max(p[4][i], part)
+        p[3] = max(p[3], marks[-1] - marks[0])
+        if now - p[0] >= PROFILE_PERIOD:
+            n = float(p[1])
+            log('frames: %.0f a second with the mod at work; it took %.2f ms a frame (heatmap '
+                '%.2f, other maps %.2f, marks %.2f, light %.2f), %.2f ms at most (%.2f, %.2f, '
+                '%.2f, %.2f); budget %.2f ms'
+                % ((n / (now - p[0]), sum(p[2]) / n * 1e3) + tuple(v / n * 1e3 for v in p[2])
+                   + (p[3] * 1e3,) + tuple(v * 1e3 for v in p[4]) + (self._slice() * 1e3,)))
+            self.prof = [now, 0, [0.0] * 4, 0.0, [0.0] * 4]
+
+    @staticmethod
+    def _left(frame_end, floor, most):
+        """Seconds a part of the frame's work may take: what is left of the frame's budget,
+        `most` at the most and `floor` at least (so it never stops)."""
+        return min(most, max(floor, frame_end - time.clock()))
 
     def _threat_slice(self):
         """Seconds of a frame the threat marks may look for."""
@@ -4700,6 +4848,8 @@ class Heatmap(object):
         self._drop_secondaries()
         self._drop_xrays()
         self.threats.drop_textures()
+        self._rough.clear()
+        self.prof = None
         self.drums = {}
         self.spot.destroy()
         self.target = None
