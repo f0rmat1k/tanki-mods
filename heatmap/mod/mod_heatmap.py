@@ -104,7 +104,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.4.0'
+__version__ = '1.4.1'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -2881,7 +2881,7 @@ SPOT_TALL = 8.0           # meters: foliage taller than this is a tree, its leav
 SPOT_CROWN = 0.35         # ... begin this share of its height up
 SPOT_SHRINK = 0.8         # the leaves fill this share of the box around a bush
 SPOT_EYE = 0.5            # meters the commander's eye is above the gun
-LIGHT_LAMP = 14           # pixels: a lamp of the light on a screen 1080 lines high
+LIGHT_LAMP = 20           # pixels: a lamp of the light on a screen 1080 lines high
 LIGHT_RGB = ((235, 60, 50), (250, 205, 40), (70, 230, 80))   # red, yellow, green
 LIGHT_Z = 0.97
 
