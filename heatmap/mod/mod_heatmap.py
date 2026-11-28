@@ -67,8 +67,10 @@ so its real angle and what of it terrain and other vehicles hide are taken into 
 lower front plate does not count, and the penetrable armor has to make `threat_area` square
 meters (ThreatMarks).
 Clip numbers (`clip_marks`, on by default, a toggle in the panel): over an enemy whose gun has a
-drum, the number of shells in it, blue; violet for an autoreloading gun. It stands beside the
-"!", the two together centered over the vehicle (ThreatMarks._place).
+drum, the shells left in it, blue; violet for an autoreloading gun. They are counted from the
+shots the client sees it fire, with the reload times of its gun (Drum); a number that is only a
+guess (nothing seen yet, or a reload could have been done) is pale. It stands beside the "!",
+the two together centered over the vehicle (ThreatMarks._place).
 Known limit: the shot is a straight line from the gun (no ballistic drop).
 """
 import json
@@ -98,7 +100,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.2.0'
+__version__ = '1.3.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -141,8 +143,8 @@ DEFAULTS = {
     'threat_area': 0.5,       # square meters of open, penetrable armor it takes (the lower
                               # front plate left out)
     'threat_margin': 0.05,    # the armor must be below the penetration by this share
-    'clip_marks': True,       # over enemies with a drum, the shells in it: blue, and violet
-                              # for an autoreloading gun
+    'clip_marks': True,       # over enemies with a drum, the shells left in it: blue, and
+                              # violet for an autoreloading gun; pale when it is a guess
     'debug': False,
 }
 
@@ -1338,7 +1340,7 @@ def render_panel(cfg, res, font, measured=None):
     y += ROW
     toggle(y, 'threat_marks', u'«!» над врагами, что пробьют меня')
     y += ROW
-    toggle(y, 'clip_marks', u'Число снарядов в барабане над врагами')
+    toggle(y, 'clip_marks', u'Сколько осталось в барабане у врагов')
     y += ROW
 
     y += 8
@@ -2193,14 +2195,17 @@ DIGITS = {
 }
 
 
-def number_png(text, h, rgb):
-    """A number about h pixels high in rgb, outlined dark, of blocky 5x7 digits; (png, w, h)."""
+def number_png(text, h, rgb, opacity=1.0):
+    """A number about h pixels high in rgb, outlined dark, of blocky 5x7 digits, drawn with
+    `opacity`; (png, w, h)."""
     k = max(2, int(round(h / 8.0)))       # pixels of a digit's dot
     o = max(1, k // 2)                    # of the outline
     w = len(text) * 6 * k - k + 2 * o
     hh = 7 * k + 2 * o
     c = Canvas(w, hh, (0, 0, 0, 0))
-    for grow, rgba in ((o, (12, 12, 12, 230)), (0, tuple(rgb) + (255,))):
+    # the outline fades less than the digits, so a pale number still reads over a bright ground
+    for grow, rgba in ((o, (12, 12, 12, int(230 * (0.5 + 0.5 * opacity)))),
+                       (0, tuple(rgb) + (int(255 * opacity),))):
         x0 = o
         for ch in text:
             for r, row in enumerate(DIGITS[ch]):
@@ -2212,18 +2217,99 @@ def number_png(text, h, rgb):
     return c.png(), w, hh
 
 
-def clip_of(vehicle):
-    """('drum' or 'autoreload', shells in the clip) of a vehicle's gun; None for a gun loaded
-    a shell at a time (vehicles.py: the 'clip' and 'autoreload' tags, gun.clip[0])."""
+CLIP_GUESS = 0.45         # opacity of a number that is a guess, not counted from shots seen
+DRUM_FAST = 0.75          # the quickest reload crew, equipment and food may give: a share of
+                          # the gun's own reload time
+
+
+def drum_of(vehicle):
+    """A Drum for the vehicle's gun; None for a gun loaded a shell at a time (vehicles.py: the
+    'clip' and 'autoreload' tags, gun.clip[0], gun.reloadTime, gun.autoreload.reloadTime)."""
     try:
         gun = vehicle.typeDescriptor.gun
         n = int(gun.clip[0])
-        tags = gun.tags
+        if n <= 1:
+            return None
+        if 'autoreload' in gun.tags:
+            times = tuple(float(t) for t in gun.autoreload.reloadTime)
+            return Drum('autoreload', n, max(times), times) if times else None
+        return Drum('drum', n, float(gun.reloadTime), ())
     except Exception:
         return None
-    if n <= 1:
-        return None
-    return ('autoreload' if 'autoreload' in tags else 'drum'), n
+
+
+class Drum(object):
+    """What is left in an enemy's clip, counted from the shots the client sees it fire
+    (Vehicle.showShooting, while it is spotted).
+
+    'drum': shells go back only all at once, `reload` seconds after the last one is fired (or
+    when its crew reloads by hand, which takes as long). So shots none of which comes
+    reload * DRUM_FAST after the one before have no reload between them, and after m of them at
+    most n - m are left, whatever the drum held when they began: a number that is not a guess.
+    It stays one until a reload could be done, then it is a guess; an empty drum is taken as
+    full again once `reload` has gone by. Before any shot is seen the drum is guessed full.
+    'autoreload': shells come back one at a time, times[k] seconds for the one after k in the
+    clip; a count is not a guess until the next shell could be back.
+    A shot from a drum taken for empty means a reload was missed: it starts over from full."""
+
+    def __init__(self, kind, n, reload, times):
+        self.kind, self.n, self.reload, self.times = kind, n, reload, times
+        self.left = float(n)
+        self.sure_until = None    # BigWorld.time() until which self.left is not a guess
+        self.last = None          # BigWorld.time() of the last shot seen
+        self.run = 0              # shots with no room for a reload between them
+        self.empty_at = None      # BigWorld.time() the drum was emptied
+        self.filled_to = None     # autoreload: BigWorld.time() self.left is brought up to
+
+    def _next(self):
+        """Seconds the next shell of an autoreloading clip takes to come back."""
+        return self.times[min(int(self.left), len(self.times) - 1)]
+
+    def _refill(self, now):
+        if self.filled_to is None or now <= self.filled_to:
+            self.filled_to = now if self.filled_to is None else self.filled_to
+            return
+        dt, self.filled_to = now - self.filled_to, now
+        while dt > 0.0 and self.left < self.n:
+            step = self._next()
+            need = (int(self.left) + 1 - self.left) * step
+            if dt >= need:
+                self.left = float(int(self.left) + 1)
+                dt -= need
+            else:
+                self.left += dt / step
+                dt = 0.0
+
+    def shot(self, now, burst):
+        """The enemy fired `burst` shells at BigWorld.time() now."""
+        if self.kind == 'autoreload':
+            self._refill(now)
+            self.left = max(0.0, self.left - burst)
+            self.last = now
+            self.sure_until = now + self._next() * DRUM_FAST
+            return
+        gap = None if self.last is None else now - self.last
+        if gap is None or gap >= self.reload * DRUM_FAST:
+            self.run = 0
+            if self.left <= 0.0:
+                self.left = float(self.n)     # it was reloaded meanwhile
+        elif self.left <= 0.0:
+            self.left, self.run = float(self.n), 0
+        self.run += burst
+        self.left = 0.0 if self.run >= self.n else max(0.0, self.left - burst)
+        self.last = now
+        if self.left <= 0.0:
+            self.empty_at = now
+        self.sure_until = now + self.reload * DRUM_FAST
+
+    def value(self, now):
+        """(shells left, not a guess?) at BigWorld.time() now."""
+        if self.kind == 'autoreload':
+            self._refill(now)
+        elif (self.left <= 0.0 and self.empty_at is not None
+              and now - self.empty_at >= self.reload):
+            self.left, self.run = float(self.n), 0
+        return int(self.left), self.sure_until is not None and now < self.sure_until
 LFP_LENGTH = 0.3          # the lower front plate: in the front share of the hull's box ...
 LFP_HEIGHT = 0.5          # ... and in its lower share
 
@@ -2311,9 +2397,8 @@ class ThreatMarks(object):
         self.job = None       # generator of the look in progress ...
         self.job_id = None    # ... at this enemy
         self.deadline = 0.0
-        self.clips = {}       # enemy id -> [GUI.Simple, (kind, shells)] of its clip number
-        self.clip_info = {}   # enemy id -> clip_of(it)
-        self.clip_tex = {}    # (kind, shells) -> (texture name, w, h)
+        self.clips = {}       # enemy id -> [GUI.Simple, (kind, shells, sure)] of its number
+        self.clip_tex = {}    # (kind, shells, sure) -> (texture name, w, h)
 
     def clear(self):
         for item in self.marks.values() + self.clips.values():
@@ -2323,7 +2408,6 @@ class ThreatMarks(object):
                 pass
         self.marks.clear()
         self.clips.clear()
-        self.clip_info.clear()
         self.found.clear()
         self.tops.clear()
         self.job = self.job_id = None
@@ -2336,14 +2420,15 @@ class ThreatMarks(object):
         self.size = None
 
     def _clip_texture(self, clip):
-        """(texture name, w, h) of the number for clip (kind, shells)."""
+        """(texture name, w, h) of the number for clip (kind, shells, sure): a guess is pale."""
         got = self.clip_tex.get(clip)
         if got is None:
             owner = self.owner
             sh = GUI.screenResolution()[1]
             png, w, h = number_png(str(clip[1]), max(10, int(round(CLIP_HEIGHT * sh / 1080.0))),
-                                   CLIP_RGB[clip[0]])
-            name = 'hm_clip_%s_%d_%d.png' % (clip[0], clip[1], os.getpid())
+                                   CLIP_RGB[clip[0]], 1.0 if clip[2] else CLIP_GUESS)
+            name = 'hm_clip_%s_%d_%s_%d.png' % (clip[0], clip[1], 'sure' if clip[2] else 'guess',
+                                                 os.getpid())
             with open(os.path.join(owner.cache_dir, name), 'wb') as f:
                 f.write(png)
             tex = '%s/%s' % (owner.cache_vfs, name)
@@ -2424,10 +2509,10 @@ class ThreatMarks(object):
         for eid in list(self.found):
             if eid not in enemies:
                 del self.found[eid]
-        for d in (self.tops, self.clip_info):
-            for eid in list(d):
-                if eid not in enemies:
-                    del d[eid]
+        for eid in list(self.tops):
+            if eid not in enemies:
+                del self.tops[eid]
+        drums = self.owner.drums
         if self.job_id is not None and self.job_id not in enemies:
             self.job = self.job_id = None
         shown = {}
@@ -2437,8 +2522,8 @@ class ThreatMarks(object):
                 try:
                     if eid not in self.tops:
                         self.tops[eid] = self._top(entity)
-                    if clips and eid not in self.clip_info:
-                        self.clip_info[eid] = clip_of(entity)
+                    if clips and eid not in drums:
+                        drums[eid] = drum_of(entity)
                     p = entity.position
                     at = view.point((p.x, p.y + self.tops[eid], p.z))
                 except Exception:
@@ -2450,7 +2535,8 @@ class ThreatMarks(object):
         for eid in shown:
             f = self.found.get(eid)
             level = f[0] if f is not None else None
-            clip = self.clip_info.get(eid) if clips else None
+            drum = drums.get(eid) if clips else None
+            clip = (drum.kind,) + drum.value(now) if drum is not None else None
             if level is not None or clip is not None:
                 wanted[eid] = (level, clip)
         for store, k in ((self.marks, 0), (self.clips, 1)):
@@ -2835,6 +2921,7 @@ class Heatmap(object):
         self._scan_no = -1
         self._walls = {}            # entity id -> (time, behind a wall?)
         self.threats = ThreatMarks(self)
+        self.drums = {}             # enemy id -> Drum (None: no clip) for the battle
         log('v%s loaded; cache=%s' % (__version__, self.cache_dir))
 
     # ---- files ----
@@ -4067,6 +4154,21 @@ class Heatmap(object):
                 return True
         return self.panel.on_event(event)
 
+    def on_shooting(self, vehicle, burst):
+        """An enemy the client sees fired (Vehicle.showShooting): count it in its drum."""
+        if not self.in_battle:
+            return
+        player = BigWorld.player()
+        if vehicle.id == getattr(player, 'playerVehicleID', None):
+            return
+        if vehicle.publicInfo['team'] == player.team:
+            return
+        drum = self.drums.get(vehicle.id, _MISSING)
+        if drum is _MISSING:
+            drum = self.drums[vehicle.id] = drum_of(vehicle)
+        if drum is not None:
+            drum.shot(BigWorld.time(), max(1, int(burst or 1)))
+
     def on_avatar_ready(self):
         self.on_battle_end()
         self.cfg = _load_config(self.root)    # the file may have been edited between battles
@@ -4118,6 +4220,7 @@ class Heatmap(object):
         self._drop_secondaries()
         self._drop_xrays()
         self.threats.drop_textures()
+        self.drums = {}
         self.target = None
         self.job = None
         self.pic = self.pic_sig = self.last_key = self.cur_box = None
@@ -4161,11 +4264,34 @@ def _hook_keys():
     game.handleKeyEvent = handleKeyEvent
 
 
+def _hook_shots():
+    """Every shot of a vehicle the client sees goes through Vehicle.showShooting."""
+    try:
+        import Vehicle as vehicle_module
+        orig = vehicle_module.Vehicle.showShooting
+    except Exception:
+        log('no Vehicle.showShooting: the drums are not counted', traceback.format_exc())
+        return
+
+    def showShooting(self, burstCount, *args, **kwargs):
+        try:
+            if g_heatmap is not None:
+                g_heatmap.on_shooting(self, burstCount)
+        except Exception:
+            if g_heatmap is not None and 'shooting' not in g_heatmap.logged:
+                g_heatmap.logged.add('shooting')
+                log('counting a shot failed', traceback.format_exc())
+        return orig(self, burstCount, *args, **kwargs)
+
+    vehicle_module.Vehicle.showShooting = showShooting
+
+
 def init():
     global g_heatmap
     try:
         g_heatmap = Heatmap()
         _hook_keys()
+        _hook_shots()
         g_playerEvents.onAvatarReady += g_heatmap.on_avatar_ready
         g_playerEvents.onAvatarBecomeNonPlayer += g_heatmap.on_battle_end
     except Exception:

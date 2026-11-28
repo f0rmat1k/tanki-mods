@@ -185,12 +185,15 @@ check(not numbers(), 'a gun loaded a shell at a time: no number')
 # the shooter's gun gets a drum of 4: the number stands beside the "!"
 shooter.typeDescriptor.gun.clip = (4, 2.5)
 shooter.typeDescriptor.gun.tags = frozenset(['clip'])
+shooter.typeDescriptor.gun.reloadTime = 30.0
+g.drums.clear()       # in the game a vehicle's gun is known once and does not change
 relook()
 num = numbers().get(shooter.id)
 excl = g.threats.marks.get(shooter.id)
-check(num is not None and num[1] == ('drum', 4) and 'hm_clip_drum_4' in num[0].textureName
+check(num is not None and num[1] == ('drum', 4, False)
+      and 'hm_clip_drum_4_guess' in num[0].textureName
       and excl is not None and excl[0].visible,
-      'a drum of 4: the number and the "!" both over it')
+      'a drum of 4, no shot seen: a pale 4 (a guess) and the "!" both over it')
 with open(os.path.join(CACHE, num[0].textureName.split('/')[-1]), 'rb') as f:
     open(os.path.join(OUT, 'clip_drum_4.png'), 'wb').write(f.read())
 ex, nx = excl[0], num[0]
@@ -214,13 +217,91 @@ auto = Vehicle(63, 2, (6.0, 0.0, 36.0), math.radians(180.0))
 auto.typeDescriptor.gun = gun_of((50.0, False, 'ARMOR_PIERCING'))
 auto.typeDescriptor.gun.clip = (3, 1.5)
 auto.typeDescriptor.gun.tags = frozenset(['clip', 'autoreload'])
+auto.typeDescriptor.gun.autoreload = Obj(reloadTime=(3.0, 3.0, 3.0))
 ENTITIES[auto.id] = auto
 frames(60)
 num = numbers().get(auto.id)
-check(num is not None and num[1] == ('autoreload', 3) and 'hm_clip_autoreload_3' in num[0].textureName,
+check(num is not None and num[1] == ('autoreload', 3, False)
+      and 'hm_clip_autoreload_3' in num[0].textureName,
       'an autoreloading gun of 3: its own color')
 with open(os.path.join(CACHE, num[0].textureName.split('/')[-1]), 'rb') as f:
     open(os.path.join(OUT, 'clip_autoreload_3.png'), 'wb').write(f.read())
+
+
+# ---- what is left in the drum, counted from the shots seen ----
+def left(vid):
+    item = g.threats.clips.get(vid)
+    return item[1][1:] if item is not None and item[0].visible else None
+
+
+def fire(vehicle, burst=1):
+    vehicle.showShooting(burst, 0)       # what the server calls on the entity
+    frames(2)
+
+
+shown_before = getattr(shooter, 'shown', 0)
+fire(shooter)
+check(left(shooter.id) == (3, True) and shooter.shown == shown_before + 1,
+      'a shot seen: 3 left, not a guess (and the game still gets the call)')
+with open(os.path.join(CACHE, g.threats.clips[shooter.id][0].textureName.split('/')[-1]),
+          'rb') as f:
+    open(os.path.join(OUT, 'clip_drum_3_sure.png'), 'wb').write(f.read())
+frames(2300)
+check(left(shooter.id) == (3, False), 'a reload could be done by now: 3 is a guess')
+for _ in range(3):
+    fire(shooter)
+    frames(200)
+check(left(shooter.id) == (0, True), 'three more shots: empty for sure')
+frames(2300)
+check(left(shooter.id) == (0, False), 'the quickest reload could be over: 0 is a guess')
+frames(800)
+check(left(shooter.id) == (4, False), 'its own reload time over: full, a guess')
+for _ in range(4):
+    fire(shooter)
+    frames(150)
+check(left(shooter.id) == (0, True), 'four shots with no room for a reload: empty')
+fire(shooter)
+check(left(shooter.id) == (3, True), 'a shot from a drum taken for empty: a reload was missed, '
+      'counted from full again')
+fire(shooter, burst=2)
+check(left(shooter.id) == (1, True), 'a burst of two counts two')
+ally_gun = Vehicle(64, 1, (-6.0, 0.0, 30.0), 0.0)
+ally_gun.typeDescriptor.gun = gun_of((50.0, False, 'ARMOR_PIERCING'))
+ally_gun.typeDescriptor.gun.clip, ally_gun.typeDescriptor.gun.tags = (4, 2.5), frozenset(['clip'])
+ally_gun.typeDescriptor.gun.reloadTime = 30.0
+ENTITIES[ally_gun.id] = ally_gun
+fire(ally_gun)
+me.typeDescriptor.gun = ally_gun.typeDescriptor.gun
+fire(me)
+check(ally_gun.id not in g.drums and me.id not in g.drums and ally_gun.id not in g.threats.clips,
+      'shots of allies and of the player are not counted, allies get no number')
+del ENTITIES[ally_gun.id]
+# an autoreloading gun: a shell back every 3 s
+fire(auto)
+check(left(auto.id) == (2, True), 'autoreload: a shot, 2 left')
+frames(230)
+check(left(auto.id) == (2, False), 'a shell could be back by now: a guess')
+frames(80)
+check(left(auto.id) == (3, False), 'its own time for a shell over: back to 3')
+for _ in range(3):
+    fire(auto)
+    frames(50)
+check(left(auto.id) == (0, True), 'three quick shots: empty')
+frames(900)
+check(left(auto.id) == (3, False), 'nine seconds later the clip is full again')
+# a model of its own, not drawn: the numbers a drum gives at given times
+d = hm.Drum('drum', 5, 20.0, ())
+check(d.value(0.0) == (5, False), 'Drum: full, a guess before any shot')
+for t in (1.0, 2.0, 3.0, 4.0, 5.0):
+    d.shot(t, 1)
+check(d.value(5.5) == (0, True) and d.value(19.9) == (0, True) and d.value(21.0) == (0, False)
+      and d.value(25.5) == (5, False), 'Drum: emptied, then a guess, then full again')
+d = hm.Drum('drum', 5, 20.0, ())
+d.shot(0.0, 1)
+d.shot(30.0, 1)
+check(d.value(30.5) == (3, True), 'Drum: a long pause between shots keeps the count (no reload '
+      'while shells are left)')
+
 big = hm.number_png('12', 24, (255, 255, 255))
 check(big[1] > hm.number_png('3', 24, (255, 255, 255))[1], 'two digits are wider than one')
 # the numbers without the "!", and off

@@ -326,6 +326,13 @@ class Vehicle(object):
         return [Obj(dist=h[0], hitAngleCos=h[1], matInfo=self.getMatinfo(h[3], h[2]),
                     compName=h[3]) for h in hits]
 
+    def showShooting(self, burstCount, currentGuns, isPredictedShot=False):
+        """The game's entity method the server calls for every shot (client/Vehicle.py)."""
+        self.shown = getattr(self, 'shown', 0) + burstCount
+
+
+module('Vehicle', Vehicle=Vehicle)
+
 
 # ---- game modules ----
 
