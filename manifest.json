@@ -57,12 +57,12 @@
       "dirs": [
         "res_mods/{client}/mods/heatmap_cache"
       ],
-      "file": "heatmap_1.4.0.mtmod",
+      "file": "heatmap_1.4.1.mtmod",
       "name": "Тепловая карта пробития",
-      "sha256": "61b6906bd0fc73b90f6d4d7218b6957fc6eaad2e27d64ed41490ddc70a5e0dc5",
+      "sha256": "94d60fde86d2d202db6842f36b2d6d4fc6c1627d72c6fe8def452baf657f5ef4",
       "size": 201863,
-      "url": "https://github.com/f0rmat1k/tanki-mods/releases/download/heatmap-v1.4.0/heatmap_1.4.0.mtmod",
-      "version": "1.4.0"
+      "url": "https://github.com/f0rmat1k/tanki-mods/releases/download/heatmap-v1.4.1/heatmap_1.4.1.mtmod",
+      "version": "1.4.1"
     },
     "nearyou_ranks": {
       "description": "Ранг и сложность танка из тир-листа Near_You в карусели ангара; фильтр в поиске: #S, #A+, #лёгкий",
