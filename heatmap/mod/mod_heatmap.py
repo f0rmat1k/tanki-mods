@@ -104,7 +104,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.5.0'
+__version__ = '1.6.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -2927,7 +2927,10 @@ SPOT_TALL = 8.0           # meters: foliage taller than this is a tree, its leav
 SPOT_CROWN = 0.35         # ... begin this share of its height up
 SPOT_SHRINK = 0.8         # the leaves fill this share of the box around a bush
 SPOT_EYE = 0.5            # meters the commander's eye is above the gun
-LIGHT_LAMP = 20           # pixels: a lamp of the light on a screen 1080 lines high
+LIGHT_LAMP = 100          # pixels: a lamp of the light on a screen 1080 lines high
+COUNT_HEIGHT = 72         # pixels: the number over the light, of the enemies in the line of fire
+COUNT_GAP = 10            # pixels between it and the light
+COUNT_RGB = ((150, 150, 150), (240, 240, 240))   # none in the line of fire, some
 LIGHT_RGB = ((235, 60, 50), (250, 205, 40), (70, 230, 80))   # red, yellow, green
 LIGHT_Z = 0.97
 
@@ -3118,7 +3121,8 @@ def light_png(lamp, lit):
 
 class SpotLight(object):
     """A light over the ammo panel: would a shot now get the player spotted by an enemy it
-    can see? Red: yes, even by an enemy whose view range is only spot_view_min times the
+    can see? Over it, how many of the enemies on the map (spotted, alive) the player's gun has
+    a clear straight line to (_in_line). Red: yes, even by an enemy whose view range is only spot_view_min times the
     base of its turret; yellow: by one with spot_view_max times; green: by none of them.
 
     The rule (constants.VISIBILITY; the hangar's figures, items/utils.getInvisibility): an
@@ -3138,11 +3142,14 @@ class SpotLight(object):
         self.owner = owner
         self.flora = None         # Flora of the map, None: not read
         self.flora_map = None     # the map it is of
-        self.found = {}           # enemy id -> (level, BigWorld.time(), key, cast time)
+        self.found = {}           # enemy id -> (level, BigWorld.time(), key, cast time,
+                                  # a clear line from the player's gun to it?)
         self.comp = None
         self.tex = {}             # level or None -> (texture, w, h)
         self.lit = _MISSING       # what the light shows now
-        self.placed = None        # (lit, screen, place) the picture was last put for
+        self.placed = None        # (lit, count, screen, place) the pictures were put for
+        self.count_comp = None    # the number of enemies in the line of fire, over the light
+        self.count_tex = {}       # how many -> (texture, w, h)
 
     def prepare(self, player):
         """At the start of a battle: the trees and bushes of the map, once a map."""
@@ -3176,21 +3183,24 @@ class SpotLight(object):
     def clear(self):
         """Nothing shown, nothing known (the textures stay)."""
         self.found.clear()
-        if self.comp is not None:
-            self.comp.visible = False
+        for c in (self.comp, self.count_comp):
+            if c is not None:
+                c.visible = False
         self.lit = _MISSING
         self.placed = None
 
     def destroy(self):
         """The end of a battle: the folder with the pictures is emptied."""
-        if self.comp is not None:
-            try:
-                GUI.delRoot(self.comp)
-            except Exception:
-                pass
-        self.comp = None
+        for c in (self.comp, self.count_comp):
+            if c is not None:
+                try:
+                    GUI.delRoot(c)
+                except Exception:
+                    pass
+        self.comp = self.count_comp = None
         self.found.clear()
         self.tex.clear()
+        self.count_tex.clear()
         self.lit = _MISSING
         self.placed = None
 
@@ -3248,7 +3258,8 @@ class SpotLight(object):
         if me is not None and enemies:
             self._work(player, me, enemies, now, budget)
         levels = [f[0] for f in self.found.values()]
-        self._show(max(levels) if levels else None)
+        self._show(max(levels) if levels else None,
+                   sum(1 for f in self.found.values() if f[4]))
 
     def _work(self, player, me, enemies, now, budget):
         deadline = time.clock() + budget
@@ -3264,6 +3275,7 @@ class SpotLight(object):
             enemy = enemies[eid]
             if points is None:
                 points = self.points(me)
+                gun = _gun_point(me)
                 camo = self.camo(player)
                 view_min = self._setting('spot_view_min', 0.5, 2.0)
                 view_max = max(view_min, self._setting('spot_view_max', 0.5, 2.0))
@@ -3273,13 +3285,14 @@ class SpotLight(object):
                 eye = (g[0], g[1] + SPOT_EYE, g[2])
                 base = float(enemy.typeDescriptor.turret.circularVisionRadius)
             except Exception:
-                self.found[eid] = (0, now, None, now)
+                self.found[eid] = (0, now, None, now, False)
                 continue
-            key = (eye, points, round(camo, 3))
+            key = (eye, points + [gun], round(camo, 3))
             if (f is not None and f[2] is not None and now - f[3] < SPOT_RECAST
                     and not self._moved(f[2], key)):
-                self.found[eid] = (f[0], now, f[2], f[3])
+                self.found[eid] = (f[0], now, f[2], f[3], f[4])
                 continue
+            hit = self._in_line(gun, enemy, me.id)
             level = spot_level(eye, points, camo, min(VIS_MAX, base * view_min),
                                min(VIS_MAX, base * view_max), bush, self.flora, self._blocked)
             if self.owner.cfg['debug'] and (f is None or f[0] != level):
@@ -3288,7 +3301,38 @@ class SpotLight(object):
                        math.sqrt(sum((eye[k] - points[4][k]) ** 2 for k in xrange(3))),
                        min(VIS_MAX, base * view_min), min(VIS_MAX, base * view_max), camo,
                        ('hidden', 'maybe', 'spotted')[level]))
-            self.found[eid] = (level, now, key, now)
+            self.found[eid] = (level, now, key, now, hit)
+
+    def _in_line(self, gun, enemy, my_id):
+        """Whether a straight line from the player's gun reaches the middle of one of the
+        enemy's parts (tracks, hull, turret, gun) past terrain, buildings and other vehicles:
+        it can be shot at and hit now (the gun's angles and the shell's drop left aside).
+        The other vehicles' collision models are asked for here and not kept (_occluders)."""
+        corners = target_corners(enemy)
+        n = float(len(corners))
+        center = tuple(sum(c[k] for c in corners) / n for k in xrange(3))
+        radius = math.sqrt(max(sum((c[k] - center[k]) ** 2 for k in xrange(3))
+                               for c in corners))
+        others = _occluders(enemy.id, gun, center, radius, my_id)
+        V3 = Math.Vector3
+        a = V3(*gun)
+        for k in xrange(0, len(corners), 8):
+            part = corners[k:k + 8]
+            p = tuple(sum(c[i] for c in part) / 8.0 for i in xrange(3))
+            if self._blocked(gun, p):
+                continue
+            b = V3(*p)
+            free = True
+            for fn in others:
+                try:
+                    if fn(a, b):
+                        free = False
+                        break
+                except Exception:
+                    pass
+            if free:
+                return True
+        return False
 
     @staticmethod
     def _moved(a, b):
@@ -3309,11 +3353,29 @@ class SpotLight(object):
         except Exception:
             return False
 
-    def _show(self, lit):
-        """The light with level `lit` on (None: all off), where the settings put it."""
+    def _picture(self, store, key, name, make):
+        """(texture, w, h) of a picture kept in store under key, made by make() -> (png, w, h)."""
+        got = store.get(key)
+        if got is None:
+            owner = self.owner
+            png, w, h = make()
+            with open(os.path.join(owner.cache_dir, name), 'wb') as f:
+                f.write(png)
+            tex = '%s/%s' % (owner.cache_vfs, name)
+            try:
+                ResMgr.purge(tex)
+            except Exception:
+                pass
+            got = store[key] = (tex, w, h)
+        return got
+
+    def _show(self, lit, count=0):
+        """The light with level `lit` on (None: all off), where the settings put it, and over it
+        `count`: the enemies in the line of fire."""
         owner = self.owner
         sw, sh = GUI.screenResolution()[:2]
-        place = (lit, sw, sh, owner.cfg.get('spot_light_x'), owner.cfg.get('spot_light_y'))
+        place = (lit, count, sw, sh, owner.cfg.get('spot_light_x'),
+                 owner.cfg.get('spot_light_y'))
         if place == self.placed:
             return        # as it is on the screen already: no calls into the engine
         got = self.tex.get(lit)
@@ -3341,6 +3403,20 @@ class SpotLight(object):
         c.width, c.height = w, h
         c.position = (x / sw * 2.0 - 1.0, 1.0 - (bottom - h) / sh * 2.0, LIGHT_Z)
         c.visible = True
+        # the number of the enemies in the line of fire, over its middle
+        ctex, cw, ch = self._picture(
+            self.count_tex, count, 'hm_count_%d_%d.png' % (count, os.getpid()),
+            lambda: number_png(str(count), max(10, int(round(COUNT_HEIGHT * k))),
+                               COUNT_RGB[1 if count else 0]))
+        n = self.count_comp
+        if n is None:
+            n = self.count_comp = ThreatMarks._new_comp(ctex)
+        else:
+            n.textureName = ctex
+        n.width, n.height = cw, ch
+        top = bottom - h - COUNT_GAP * k
+        n.position = ((x + (w - cw) * 0.5) / sw * 2.0 - 1.0, 1.0 - (top - ch) / sh * 2.0, LIGHT_Z)
+        n.visible = True
         self.placed = place
 
 

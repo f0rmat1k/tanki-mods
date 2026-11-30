@@ -131,6 +131,40 @@ WALL['x'] = 5.0
 check(settle() == 0, 'a building between: green')
 WALL['x'] = None
 check(settle() == 2, 'red again in the open')
+
+
+# ---- over the light: how many enemies the gun has a clear line to ----
+def in_line():
+    n = g.spot.count_comp
+    check(n is not None and n.visible and n in ROOTS, 'the number is on screen')
+    return int(n.textureName.split('/')[-1].split('_')[2])
+
+
+check(in_line() == 1, 'one enemy in the open: 1 over the light')
+n, c = g.spot.count_comp, g.spot.comp
+check(abs(n.position[0] + n.width / 1920.0 - (c.position[0] + c.width / 1920.0)) < 0.01
+      and n.position[1] - n.height * 2.0 / 1080 > c.position[1]
+      and n.position[1] - n.height * 2.0 / 1080 - c.position[1] < 0.05,
+      'it stands over the middle of the light')
+with open(os.path.join(CACHE, n.textureName.split('/')[-1]), 'rb') as f:
+    open(os.path.join(OUT, 'spot_count_1.png'), 'wb').write(f.read())
+WALL['x'] = 5.0
+settle()
+check(in_line() == 0, 'behind a building: 0')
+WALL['x'] = None
+blocker = Vehicle(71, 1, (0.0, 0.0, 125.0), 0.0)     # an ally right on the line
+ENTITIES[blocker.id] = blocker
+settle()
+check(in_line() == 0, 'an ally on the line: 0')
+del ENTITIES[blocker.id]
+behind = Vehicle(72, 2, (20.0, 0.0, -150.0), 0.0)     # off the screen, behind the player
+behind.typeDescriptor.turret = Obj(circularVisionRadius=400.0)
+ENTITIES[behind.id] = behind
+settle()
+check(in_line() == 2, 'an enemy behind the player, off the screen, counts too: 2')
+del ENTITIES[behind.id]
+settle()
+check(in_line() == 1, 'back to 1')
 # beyond the view range
 spotter.matrix.translation = (0.0, 0.0, 600.0)
 check(settle() == 0, '600 m away: green')
