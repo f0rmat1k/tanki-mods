@@ -104,7 +104,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.6.0'
+__version__ = '1.6.1'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -2929,8 +2929,15 @@ SPOT_SHRINK = 0.8         # the leaves fill this share of the box around a bush
 SPOT_EYE = 0.5            # meters the commander's eye is above the gun
 LIGHT_LAMP = 100          # pixels: a lamp of the light on a screen 1080 lines high
 COUNT_HEIGHT = 72         # pixels: the number over the light, of the enemies in the line of fire
-COUNT_GAP = 10            # pixels between it and the light
-COUNT_RGB = ((150, 150, 150), (240, 240, 240))   # none in the line of fire, some
+COUNT_GAP = 30            # pixels between it and the light
+COUNT_RGB = ((150, 150, 150), (70, 230, 80), (235, 60, 50))   # none, 1-2, 3 and more
+COUNT_MANY = 3            # from this many enemies in the line of fire the number is red
+
+
+def count_rgb(count):
+    """The colour of the number of enemies in the line of fire: grey for none, green for one
+    or two, red for COUNT_MANY and more."""
+    return COUNT_RGB[0 if count <= 0 else 1 if count < COUNT_MANY else 2]
 LIGHT_RGB = ((235, 60, 50), (250, 205, 40), (70, 230, 80))   # red, yellow, green
 LIGHT_Z = 0.97
 
@@ -3407,7 +3414,7 @@ class SpotLight(object):
         ctex, cw, ch = self._picture(
             self.count_tex, count, 'hm_count_%d_%d.png' % (count, os.getpid()),
             lambda: number_png(str(count), max(10, int(round(COUNT_HEIGHT * k))),
-                               COUNT_RGB[1 if count else 0]))
+                               count_rgb(count)))
         n = self.count_comp
         if n is None:
             n = self.count_comp = ThreatMarks._new_comp(ctex)

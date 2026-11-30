@@ -144,8 +144,11 @@ check(in_line() == 1, 'one enemy in the open: 1 over the light')
 n, c = g.spot.count_comp, g.spot.comp
 check(abs(n.position[0] + n.width / 1920.0 - (c.position[0] + c.width / 1920.0)) < 0.01
       and n.position[1] - n.height * 2.0 / 1080 > c.position[1]
-      and n.position[1] - n.height * 2.0 / 1080 - c.position[1] < 0.05,
-      'it stands over the middle of the light')
+      and abs(n.position[1] - n.height * 2.0 / 1080 - c.position[1] - 30 * 2.0 / 1080) < 0.01,
+      'it stands over the middle of the light, 30 px above it')
+check([hm.count_rgb(k) for k in (0, 1, 2, 3, 7)] ==
+      [(150, 150, 150), (70, 230, 80), (70, 230, 80), (235, 60, 50), (235, 60, 50)],
+      'grey for none, green for one or two, red for three and more')
 with open(os.path.join(CACHE, n.textureName.split('/')[-1]), 'rb') as f:
     open(os.path.join(OUT, 'spot_count_1.png'), 'wb').write(f.read())
 WALL['x'] = 5.0
