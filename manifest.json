@@ -87,6 +87,19 @@
       "url": "https://github.com/f0rmat1k/tanki-mods/releases/download/nearyou_ranks-v0.4.0/nearyou_ranks_0.4.0.mtmod",
       "version": "0.4.0"
     },
+    "net.openwg.gameface": {
+      "description": "Библиотека интерфейса для модов (OpenWG). Нужна модам, которые рисуют свои окна на новом интерфейсе игры",
+      "dirs": [],
+      "file": "net.openwg.gameface_1.2.2.mtmod",
+      "library": true,
+      "name": "OpenWG Gameface",
+      "page": "https://gitlab.com/openwg/wot.gameface/-/releases",
+      "sha256": "2bb65f28663e3ab34b5a1102a1bbd1f6e17a65e1f6a898a8645c4ab732b50184",
+      "size": 48445,
+      "source": "gitlab.com/openwg/wot.gameface",
+      "url": "https://gitlab.com/-/project/68695173/uploads/43577d5bab856523c1b7a6dcada27f23/net.openwg.gameface_1.2.2.mtmod",
+      "version": "1.2.2"
+    },
     "penmap": {
       "description": "Схема брони цели, раскрашенная под ваш снаряд, и шпаргалка по своему танку перед боем. Ctrl+Shift+P — настройки в ангаре",
       "dirs": [
