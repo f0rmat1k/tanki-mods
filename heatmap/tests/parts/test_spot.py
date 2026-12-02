@@ -201,6 +201,45 @@ check(in_line() == 2, 'an enemy behind the player, off the screen, counts too: 2
 del ENTITIES[behind.id]
 settle()
 check(in_line() == 1, 'back to 1')
+
+
+# ---- the arrow: none of them near the crosshair, which way to turn ----
+def arrow():
+    a = g.spot.arrow_comp
+    if a is None or not a.visible:
+        return None
+    return a.textureName.split('/')[-1].split('_')[2]
+
+
+check(arrow() is None, 'the enemy in the line of fire is ahead: no arrow')
+STATE.cam = look_at((0.0, 6.0, -12.0), (-200.0, 1.5, 22.0))     # the camera turned left
+frames(5)
+check(in_line() == 1 and arrow() == 'right', 'looking away to the left: an arrow to the right')
+a, n = g.spot.arrow_comp, g.spot.count_comp
+check(a.position[0] > n.position[0] + n.width * 2.0 / 1920
+      and abs((a.position[1] - a.height * 2.0 / 1080) - (n.position[1] - n.height * 2.0 / 1080))
+      < 1e-6 and a.height == n.height,
+      'it stands right of the number, as high as it, on one line')
+check(png_colours(os.path.join(CACHE, a.textureName.split('/')[-1])) == set([hm.count_rgb(1)]),
+      'in the colour of the number')
+with open(os.path.join(CACHE, a.textureName.split('/')[-1]), 'rb') as f:
+    open(os.path.join(OUT, 'spot_arrow_right.png'), 'wb').write(f.read())
+STATE.cam = look_at((0.0, 6.0, -12.0), (200.0, 1.5, 22.0))      # turned right
+frames(5)
+check(arrow() == 'left' and g.spot.arrow_comp.position[0] < g.spot.count_comp.position[0],
+      'looking away to the right: an arrow to the left, left of the number')
+g.apply_settings({'fire_area': 100000})
+frames(30)
+check(arrow() is None, 'with the area as wide as the world: no arrow')
+g.apply_settings({'fire_area': 1600})
+STATE.cam = look_at((0.0, 6.0, -12.0), (0.0, 1.5, 22.0))
+frames(30)
+check(arrow() is None, 'facing it again: no arrow')
+eye_view = hm.View()
+check(hm.turn_side(eye_view, [(5.0, 1.0, -100.0), (-30.0, 1.0, 0.0)], 0.8) == 'left'
+      and hm.turn_side(eye_view, [(5.0, 1.0, -100.0)], 0.8) == 'right'
+      and hm.turn_side(eye_view, [(3.0, 1.0, 100.0), (5.0, 1.0, -100.0)], 0.8) is None,
+      'the side of the one the camera turns least to, behind it too; none if one is in the area')
 # beyond the view range
 spotter.matrix.translation = (0.0, 0.0, 600.0)
 check(settle() == 0, '600 m away: green')

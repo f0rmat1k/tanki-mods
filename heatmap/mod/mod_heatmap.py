@@ -104,7 +104,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.7.0'
+__version__ = '1.8.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -154,6 +154,9 @@ DEFAULTS = {
     'spot_light': True,       # a light over the ammo panel: would a shot now get you spotted
     'fire_count': True,       # over it (or its place): how many enemies your gun has a clear
                               # line to, green for 1-2, red for 3 and more
+    'fire_area': 1600,        # pixels (on a screen 1080 lines high) across the crosshair: with
+                              # none of those enemies there, an arrow beside the count shows the
+                              # side to turn to for the nearest of them
     'spot_view_min': 1.0,     # the enemies' view range, times the base of their turret: the
     'spot_view_max': 1.3,     # least (red: spotted even so) and the most (green: not even so)
     'spot_bush': 0.5,         # concealment a tree or a bush on the sight line gives
@@ -2942,6 +2945,51 @@ def count_rgb(count):
     """The colour of the number of enemies in the line of fire: grey for none, green for one
     or two, red for COUNT_MANY and more."""
     return COUNT_RGB[0 if count <= 0 else 1 if count < COUNT_MANY else 2]
+
+
+ARROW_GAP = 16            # pixels between the count and the arrow beside it
+COUNT_TICK = 0.05         # seconds between looks at most while the count is on: its arrow
+                          # follows the camera
+
+
+def arrow_png(h, rgb, side):
+    """A triangle h pixels high pointing to `side` ('left' or 'right') in rgb, outlined dark like
+    the digits; (png, w, h)."""
+    w = max(6, int(round(h * 0.6)))
+    o = max(1, int(round(h / 16.0)))
+    c = Canvas(w, h, (0, 0, 0, 0))
+    mid = (h - 1) / 2.0
+    for inset, rgba in ((0, (12, 12, 12, 230)), (o, tuple(rgb) + (255,))):
+        for y in xrange(inset, h - inset):
+            # the width of the triangle at this row: all of it in the middle, none at the ends
+            reach = int(round((w - 2 * inset) * (1.0 - abs(y - mid) / (mid + 0.5 - inset))))
+            if reach <= 0:
+                continue
+            if side == 'right':
+                c.rect(inset, y, inset + reach, y + 1, rgba)
+            else:
+                c.rect(w - inset - reach, y, w - inset, y + 1, rgba)
+    return c.png(), w, h
+
+
+def turn_side(view, points, half):
+    """None if one of the world points is within `half` clip units of the middle of the screen
+    across (in front of the camera); else 'left' or 'right': the side the camera turns to the
+    least to face one of them (behind it too). points must not be empty."""
+    cx, cy, cz = view.pos
+    rx, ry, rz = view.right
+    fx, fy, fz = view.fwd
+    best = None
+    for p in points:
+        vx, vy, vz = p[0] - cx, p[1] - cy, p[2] - cz
+        across = vx * rx + vy * ry + vz * rz
+        ahead = vx * fx + vy * fy + vz * fz
+        if ahead > 0.0 and abs(across / ahead / view.tan_x) <= half:
+            return None
+        turn = math.atan2(across, ahead)
+        if best is None or abs(turn) < abs(best):
+            best = turn
+    return 'right' if best >= 0.0 else 'left'
 LIGHT_RGB = ((235, 60, 50), (250, 205, 40), (70, 230, 80))   # red, yellow, green
 LIGHT_Z = 0.97
 
@@ -3168,6 +3216,8 @@ class SpotLight(object):
         self.lit = _MISSING       # what the light shows now
         self.placed = None        # (lit, count, screen, place) the pictures were put for
         self.count_comp = None    # the number of enemies in the line of fire, over the light
+        self.arrow_comp = None    # beside it: the side the nearest of them is to turn to
+        self.arrow_tex = {}       # (side, colour) -> (texture, w, h)
         self.count_tex = {}       # how many -> (texture, w, h)
         self.mode = None          # (light on, count on) the looks in self.found were made for
 
@@ -3203,7 +3253,7 @@ class SpotLight(object):
     def clear(self):
         """Nothing shown, nothing known (the textures stay)."""
         self.found.clear()
-        for c in (self.comp, self.count_comp):
+        for c in (self.comp, self.count_comp, self.arrow_comp):
             if c is not None:
                 c.visible = False
         self.lit = _MISSING
@@ -3212,13 +3262,14 @@ class SpotLight(object):
 
     def destroy(self):
         """The end of a battle: the folder with the pictures is emptied."""
-        for c in (self.comp, self.count_comp):
+        for c in (self.comp, self.count_comp, self.arrow_comp):
             if c is not None:
                 try:
                     GUI.delRoot(c)
                 except Exception:
                     pass
-        self.comp = self.count_comp = None
+        self.comp = self.count_comp = self.arrow_comp = None
+        self.arrow_tex.clear()
         self.found.clear()
         self.tex.clear()
         self.count_tex.clear()
@@ -3285,8 +3336,22 @@ class SpotLight(object):
         if me is not None and enemies:
             self._work(player, me, enemies, now, budget, light, count)
         levels = [f[0] for f in self.found.values()]
-        self._show(max(levels) if levels else None,
-                   sum(1 for f in self.found.values() if f[4]), light, count)
+        hits = [eid for eid, f in self.found.items() if f[4]]
+        side = None
+        if count and hits:
+            # none of them near the crosshair: which way to turn to the nearest of them
+            sw, sh = GUI.screenResolution()[:2]
+            half = self._setting('fire_area', 0.0, 100000.0) * 0.5 * sh / 1080.0 / (sw * 0.5)
+            points = []
+            for eid in hits:
+                try:
+                    p = enemies[eid].position
+                    points.append((p.x, p.y + 1.5, p.z))
+                except Exception:
+                    continue
+            if points:
+                side = turn_side(View(), points, half)
+        self._show(max(levels) if levels else None, len(hits), light, count, side)
 
     def _work(self, player, me, enemies, now, budget, light=True, count=True):
         deadline = time.clock() + budget
@@ -3399,13 +3464,13 @@ class SpotLight(object):
             got = store[key] = (tex, w, h)
         return got
 
-    def _show(self, lit, count=0, light=True, count_on=True):
+    def _show(self, lit, count=0, light=True, count_on=True, side=None):
         """The light with level `lit` on (None: all off), where the settings put it, and over it
         `count`: the enemies in the line of fire; each only if it is on (light, count_on), the
-        count over the light's place either way."""
+        count over the light's place either way; beside it an arrow to `side` if that is set."""
         owner = self.owner
         sw, sh = GUI.screenResolution()[:2]
-        place = (lit, count, light, count_on, sw, sh, owner.cfg.get('spot_light_x'),
+        place = (lit, count, light, count_on, side, sw, sh, owner.cfg.get('spot_light_x'),
                  owner.cfg.get('spot_light_y'))
         if place == self.placed:
             return        # as it is on the screen already: no calls into the engine
@@ -3418,9 +3483,11 @@ class SpotLight(object):
         elif self.comp is not None:
             self.comp.visible = False
         if count_on:
-            self._show_count(count, x + w * 0.5, bottom - h - COUNT_GAP * k, sw, sh, k)
-        elif self.count_comp is not None:
-            self.count_comp.visible = False
+            self._show_count(count, x + w * 0.5, bottom - h - COUNT_GAP * k, sw, sh, k, side)
+        else:
+            for c in (self.count_comp, self.arrow_comp):
+                if c is not None:
+                    c.visible = False
         self.placed = place
 
     def _show_light(self, lit, x, bottom, sw, sh):
@@ -3449,9 +3516,10 @@ class SpotLight(object):
         c.position = (x / sw * 2.0 - 1.0, 1.0 - (bottom - h) / sh * 2.0, LIGHT_Z)
         c.visible = True
 
-    def _show_count(self, count, middle, bottom, sw, sh, k):
+    def _show_count(self, count, middle, bottom, sw, sh, k, side=None):
         """The number of the enemies in the line of fire, its middle at pixel column `middle`
-        and its bottom at pixel row `bottom`, coloured by count_rgb."""
+        and its bottom at pixel row `bottom`, coloured by count_rgb; and an arrow to `side`
+        beside it, in its colour, if side is set."""
         ctex, cw, ch = self._picture(
             self.count_tex, count, 'hm_count_%d_%d.png' % (count, os.getpid()),
             lambda: number_png(str(count), max(10, int(round(COUNT_HEIGHT * k))),
@@ -3465,6 +3533,25 @@ class SpotLight(object):
         n.position = ((middle - cw * 0.5) / sw * 2.0 - 1.0, 1.0 - (bottom - ch) / sh * 2.0,
                       LIGHT_Z)
         n.visible = True
+        a = self.arrow_comp
+        if side is None:
+            if a is not None:
+                a.visible = False
+            return
+        rgb = count_rgb(count)
+        atex, aw, ah = self._picture(
+            self.arrow_tex, (side, rgb), 'hm_arrow_%s_%d_%d.png' % (side, COUNT_RGB.index(rgb),
+                                                                    os.getpid()),
+            lambda: arrow_png(ch, rgb, side))
+        if a is None:
+            a = self.arrow_comp = ThreatMarks._new_comp(atex)
+        else:
+            a.textureName = atex
+        a.width, a.height = aw, ah
+        gap = ARROW_GAP * k
+        left = middle + cw * 0.5 + gap if side == 'right' else middle - cw * 0.5 - gap - aw
+        a.position = (left / sw * 2.0 - 1.0, 1.0 - (bottom - ah) / sh * 2.0, LIGHT_Z)
+        a.visible = True
 
 
 # ---- the mod ----
@@ -4536,7 +4623,9 @@ class Heatmap(object):
             if spot:
                 self.spot.frame(player, BigWorld.time(), enemies,
                                 self._left(frame_end, SPOT_FLOOR, SPOT_SLICE), light, count)
-            return 0.0 if active else OFF_PERIOD
+            if active:
+                return 0.0
+            return COUNT_TICK if count else OFF_PERIOD
         now = BigWorld.time()
         if self.last_frame is not None and 0.0 < now - self.last_frame < 0.25:
             dt = now - self.last_frame
@@ -4655,7 +4744,7 @@ class Heatmap(object):
             self._profile(now, (frame_start, t_heat, t_maps, t_marks, time.clock()))
         if target is not None or sec_active or xray_active or threat_active:
             return 0.0
-        return IDLE_PERIOD
+        return COUNT_TICK if count else IDLE_PERIOD
 
     def _marks_on(self, player):
         """(threat marks, clip numbers): whether each is drawn: on in the settings, the
