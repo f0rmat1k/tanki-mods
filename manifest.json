@@ -1,11 +1,11 @@
 {
   "launcher": {
     "file": "tanki-mods-launcher.exe",
-    "page": "https://github.com/f0rmat1k/tanki-mods/releases/tag/launcher-v1.5.0",
-    "sha256": "6c43c56cbbedd1022fa878e30ffc4a428aeebeb81df7844c560e0a1271a43ae1",
-    "size": 11375205,
-    "url": "https://github.com/f0rmat1k/tanki-mods/releases/download/launcher-v1.5.0/tanki-mods-launcher.exe",
-    "version": "1.5.0"
+    "page": "https://github.com/f0rmat1k/tanki-mods/releases/tag/launcher-v1.6.0",
+    "sha256": "56aa484f1daf692a475cb813847f844bb86b2b46a017bf8cd5eee7cde77f17ee",
+    "size": 11377536,
+    "url": "https://github.com/f0rmat1k/tanki-mods/releases/download/launcher-v1.6.0/tanki-mods-launcher.exe",
+    "version": "1.6.0"
   },
   "mods": {
     "auto_style": {
