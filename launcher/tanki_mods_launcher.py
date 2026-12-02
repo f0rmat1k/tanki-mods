@@ -36,7 +36,7 @@ import zipfile
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-VERSION = '1.6.0'
+VERSION = '1.6.1'
 REPO = 'f0rmat1k/tanki-mods'
 MANIFEST_URL = 'https://raw.githubusercontent.com/%s/main/manifest.json' % REPO
 RELEASES_URL = 'https://github.com/%s/releases' % REPO
@@ -1001,9 +1001,10 @@ class Launcher(tk.Tk):
             self.events.put(('log', u'Игра обновилась до %s: моды ставятся в её новую папку заново. '
                                     u'Нажмите «Обновить».' % client))
         chosen = self.settings.get('selected', {})
-        # ours first, then third-party ones
+        # ours first, then the libraries other mods use, then third-party mods
         order = sorted(self.manifest['mods'].items(),
-                       key=lambda kv: (kv[1].get('kind') == 'zip', kv[1]['name']))
+                       key=lambda kv: (kv[1].get('kind') == 'zip', bool(kv[1].get('library')),
+                                       kv[1]['name']))
         for mod_id, mod in order:
             if mod.get('hidden'):   # installed along with the mods that require it
                 continue
@@ -1015,7 +1016,8 @@ class Launcher(tk.Tk):
             var = self.checks.get(mod_id)
             if var is None:
                 # a third-party mod is offered for updates only where it is already installed
-                default = chosen.get(mod_id, bool(have) if third_party else (mod_id in state or not chosen))
+                default = chosen.get(mod_id, bool(have) if third_party else (
+                    mod_id in state or not chosen or bool(mod.get('library') and have)))
                 var = self.checks[mod_id] = tk.BooleanVar(value=default)
                 var.trace_add('write', lambda *a: self._refresh_summary())
             deps_behind = any(
@@ -1193,6 +1195,13 @@ class Launcher(tk.Tk):
             tk.Label(cell, text=value, font=('Segoe UI', 12, 'bold'), fg=color, bg=BG,
                      wraplength=wrap // 2 - px(34), justify='left').pack(anchor='w', pady=(px(2), 0))
 
+        if mod.get('library'):
+            hint = tk.Frame(a, bg=CARD_SEL, padx=px(14), pady=px(10))
+            hint.pack(fill='x', pady=(px(16), 0))
+            tk.Label(hint, text=u'Библиотека для других модов, качается с %s (страница автора), '
+                                u'а не из этого репозитория.' % mod.get('source', u'сайта автора'),
+                     font=FONT_SMALL, fg=BODY2, bg=CARD_SEL, wraplength=wrap - 2 * px(14),
+                     justify='left').pack(anchor='w')
         if info['third_party']:
             hint = tk.Frame(a, bg=CARD_SEL, padx=px(14), pady=px(10))
             hint.pack(fill='x', pady=(px(16), 0))

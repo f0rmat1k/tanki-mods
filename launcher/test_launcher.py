@@ -231,6 +231,20 @@ def main():
         L.apply_changes(game, {'mods': {'xvm': dict(xvm, client='1.47.0.0')}}, {'xvm': True},
                         log.append, lambda *a: None)
         assert L.package_version(new_dir, 'com.modxvm.xvm') == '14.0.0.0004'
+
+        # a library other mods use, from its author's release page: a package id with dots,
+        # an older copy put there by hand is replaced
+        open(os.path.join(new_dir, 'izeberg.modssettingsapi_1.7.0.mtmod'), 'w').close()
+        lib = make_file(os.path.join(src, 'izeberg.modssettingsapi_1.7.1.mtmod'), b'L' * 500)
+        lib.update(name='ModsSettingsAPI', version='1.7.1', description='', dirs=[], library=True,
+                   source='github.com/IzeBerg/modssettingsapi')
+        state = L.load_json(L.installed_path(game), {})
+        assert L.installed_version(state, new_dir, 'izeberg.modssettingsapi') == '1.7.0'
+        L.apply_changes(game, {'mods': {'izeberg.modssettingsapi': lib}},
+                        {'izeberg.modssettingsapi': True}, log.append, lambda *a: None)
+        assert L.files_of(new_dir, 'izeberg.modssettingsapi') == ['izeberg.modssettingsapi_1.7.1.mtmod']
+        state = L.load_json(L.installed_path(game), {})
+        assert L.installed_version(state, new_dir, 'izeberg.modssettingsapi') == '1.7.1'
         print('ok')
     finally:
         shutil.rmtree(tmp)

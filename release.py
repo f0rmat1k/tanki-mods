@@ -3,6 +3,8 @@
 Usage: python release.py <mod> [--notes "what is new"]
        python release.py launcher           (after launcher/build.py)
        python release.py xvm --url <the archive link from modxvm.com's download page>
+       python release.py <library id> --url <the .mtmod link from its release page>
+                                         (izeberg.modssettingsapi, net.openwg.gameface)
 The mod must be built first (see its README). Needs the gh CLI logged in.
 The release is tagged <mod>-v<version>; manifest.json is committed and pushed, and the launcher
 reads it from the main branch.
@@ -119,6 +121,25 @@ EXTERNAL = {
         'zip_root': 'lesta',     # the archive holds lesta/ and wg/ builds
     },
 }
+# third-party libraries other mods use: one .mtmod for Мир танков from the author's release page,
+# downloaded by the launcher from there like a mod of ours (the key is the package id, the start
+# of the file name <id>_<version>.mtmod, which the launcher finds installed copies by)
+LIBS = {
+    'izeberg.modssettingsapi': {
+        'name': u'ModsSettingsAPI',
+        'description': u'Окно настроек модов в ангаре (IzeBerg). Нужно многим модам: без него '
+                       u'их настройки не открываются',
+        'source': u'github.com/IzeBerg/modssettingsapi',
+        'page': 'https://github.com/IzeBerg/modssettingsapi/releases',
+    },
+    'net.openwg.gameface': {
+        'name': u'OpenWG Gameface',
+        'description': u'Библиотека интерфейса для модов (OpenWG). Нужна модам, которые рисуют '
+                       u'свои окна на новом интерфейсе игры',
+        'source': u'gitlab.com/openwg/wot.gameface',
+        'page': 'https://gitlab.com/openwg/wot.gameface/-/releases',
+    },
+}
 LAUNCHER = {
     'version_file': 'launcher/tanki_mods_launcher.py',
     'built': 'launcher/dist/{version}/tanki-mods-launcher.exe',
@@ -204,16 +225,44 @@ def list_external(mod_id, url):
     print('listed', mod_id, entry['version'], 'for client', entry['client'], entry['size'])
 
 
+def list_lib(mod_id, url):
+    """Download a library's .mtmod from its author's release page and list it in the manifest."""
+    import tempfile
+    import urllib.request
+    import zipfile
+    name = url.rstrip('/').rsplit('/', 1)[-1]
+    m = re.match(r'^%s_(\d+(?:\.\d+)*)\.mtmod$' % re.escape(mod_id), name, re.I)
+    if not m:
+        raise SystemExit('the link must end in %s_<version>.mtmod: %s' % (mod_id, name))
+    fd, path = tempfile.mkstemp(suffix='.mtmod')
+    os.close(fd)
+    try:
+        req = urllib.request.Request(url, headers={'User-Agent': 'tanki-mods-release'})
+        with urllib.request.urlopen(req, timeout=120) as r, open(path, 'wb') as f:
+            f.write(r.read())
+        with zipfile.ZipFile(path) as z:     # a package of the game: a zip with its meta.xml
+            if 'meta.xml' not in z.namelist():
+                raise SystemExit('%s is not a game package (no meta.xml)' % name)
+        entry = dict(LIBS[mod_id], version=m.group(1), url=url, size=os.path.getsize(path),
+                     sha256=sha256(path), file=name, dirs=[], library=True)
+    finally:
+        os.remove(path)
+    manifest = load_manifest()
+    manifest['mods'][mod_id] = entry
+    save_manifest(manifest, 'List %s %s' % (mod_id, entry['version']))
+    print('listed', mod_id, entry['version'], entry['size'])
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('mod', choices=sorted(MODS) + sorted(EXTERNAL) + ['launcher'])
+    ap.add_argument('mod', choices=sorted(MODS) + sorted(EXTERNAL) + sorted(LIBS) + ['launcher'])
     ap.add_argument('--notes', default='')
     ap.add_argument('--url', help='third-party mods: the official archive link')
     a = ap.parse_args()
-    if a.mod in EXTERNAL:
+    if a.mod in EXTERNAL or a.mod in LIBS:
         if not a.url:
             raise SystemExit('--url is needed for %s' % a.mod)
-        return list_external(a.mod, a.url)
+        return (list_external if a.mod in EXTERNAL else list_lib)(a.mod, a.url)
     spec = LAUNCHER if a.mod == 'launcher' else MODS[a.mod]
     version = version_of(spec['version_file'])
     path = os.path.join(HERE, spec['built'].format(version=version))
