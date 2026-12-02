@@ -80,12 +80,12 @@
     "nearyou_ranks": {
       "description": "Ранг и сложность танка из тир-листа Near_You в карусели ангара; фильтр в поиске: #S, #A+, #лёгкий",
       "dirs": [],
-      "file": "nearyou_ranks_0.4.0.mtmod",
+      "file": "nearyou_ranks_0.4.1.mtmod",
       "name": "Ранги Near_You",
-      "sha256": "81dd125ae6f0faccbaa162ce34cbaaaa735fb6992b43a56ee8ee62bf99e41e22",
-      "size": 53724,
-      "url": "https://github.com/f0rmat1k/tanki-mods/releases/download/nearyou_ranks-v0.4.0/nearyou_ranks_0.4.0.mtmod",
-      "version": "0.4.0"
+      "sha256": "62d6b1d33982c8c3d3e1b8da771445d6f01133b8802d5e18a00dafdb61608273",
+      "size": 53838,
+      "url": "https://github.com/f0rmat1k/tanki-mods/releases/download/nearyou_ranks-v0.4.1/nearyou_ranks_0.4.1.mtmod",
+      "version": "0.4.1"
     },
     "net.openwg.gameface": {
       "description": "Библиотека интерфейса для модов (OpenWG). Нужна модам, которые рисуют свои окна на новом интерфейсе игры",
