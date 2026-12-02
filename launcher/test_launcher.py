@@ -197,6 +197,40 @@ def main():
         L.apply_changes(game, {'mods': {}}, {}, log.append, lambda *a: None, clean_old=True)
         names = sorted(os.listdir(mods_dir))
         assert 'wotstat.positions_2.1.1.mtmod' not in names and 'wotstat.positions_2.1.3.mtmod' in names
+
+        # ---- the game is updated: a new client version, a new and empty mods folder ----
+        with open(os.path.join(game, 'paths.xml'), 'w') as f:
+            f.write(PATHS_XML.replace('1.46.0.0', '1.47.0.0'))
+        new_dir = os.path.join(game, 'mods', '1.47.0.0')
+        state = L.load_json(L.installed_path(game), {})
+        assert state['penmap']['version'] == '0.5.3'
+        assert L.installed_version(state, new_dir, 'penmap') is None, \
+            'installed.json alone must not say installed: the new folder is empty'
+        assert L.installed_version(state, mods_dir, 'penmap') == '0.5.3'
+        # our mods: the same file is taken from the old client's folder, not downloaded again
+        offline = dict(penmap, url=pathlib.Path(os.path.join(tmp, 'gone.mtmod')).as_uri())
+        del log[:]
+        L.apply_changes(game, {'mods': {'penmap': offline}}, {'penmap': True}, log.append,
+                        lambda *a: None)
+        assert os.path.isfile(os.path.join(new_dir, 'penmap_0.5.3.mtmod'))
+        assert any(u'взят из папки игры 1.46.0.0' in m for m in log), log
+        assert not any(u'Скачиваю' in m for m in log), log
+        state = L.load_json(L.installed_path(game), {})
+        assert state['_client'] == '1.47.0.0'
+        assert L.installed_version(state, new_dir, 'penmap') == '0.5.3'
+        # a third-party archive made for the old client is not put into the new one (XVM for
+        # 1.46 in 1.47 takes the game down) ...
+        del log[:]
+        L.apply_changes(game, {'mods': {'xvm': dict(xvm, client='1.46.0.0')}}, {'xvm': True},
+                        log.append, lambda *a: None)
+        assert L.package_version(new_dir, 'com.modxvm.xvm') is None
+        assert any(u'не ставлю' in m for m in log), log
+        # ... one made for it is, and one of unknown client too
+        assert L.fits_client(xvm, '1.47.0.0') and not L.fits_client(dict(xvm, client='1.46.0.0'),
+                                                                    '1.47.0.0')
+        L.apply_changes(game, {'mods': {'xvm': dict(xvm, client='1.47.0.0')}}, {'xvm': True},
+                        log.append, lambda *a: None)
+        assert L.package_version(new_dir, 'com.modxvm.xvm') == '14.0.0.0004'
         print('ok')
     finally:
         shutil.rmtree(tmp)

@@ -186,19 +186,22 @@ def list_external(mod_id, url):
             f.write(r.read())
         with zipfile.ZipFile(path) as z:
             prefix = spec['zip_root'] + '/mods/'
-            pattern = re.compile(r'%s_(\d+(?:\.\d+)*)\.mtmod$' % re.escape(spec['package']))
-            versions = [m.group(1) for m in (pattern.search(n) for n in z.namelist()
-                                             if n.startswith(prefix)) if m]
-        if not versions:
-            raise SystemExit('no %s .mtmod under %s in the archive' % (spec['package'], prefix))
-        entry = dict(spec, kind='zip', version=versions[0], url=url, size=os.path.getsize(path),
-                     sha256=sha256(path), file=os.path.basename(url))
+            pattern = re.compile(r'^%s(\d+(?:\.\d+)+)/(?:.*/)?%s_(\d+(?:\.\d+)*)\.mtmod$'
+                                 % (re.escape(prefix), re.escape(spec['package'])))
+            found = [m.groups() for m in (pattern.match(n) for n in z.namelist()) if m]
+        if not found:
+            raise SystemExit('no %s .mtmod under %s<client>/ in the archive'
+                             % (spec['package'], prefix))
+        # the client version it is made for: the launcher does not put it into another one
+        client, version = found[0]
+        entry = dict(spec, kind='zip', version=version, client=client, url=url,
+                     size=os.path.getsize(path), sha256=sha256(path), file=os.path.basename(url))
     finally:
         os.remove(path)
     manifest = load_manifest()
     manifest['mods'][mod_id] = entry
     save_manifest(manifest, 'List %s %s' % (mod_id, entry['version']))
-    print('listed', mod_id, entry['version'], entry['size'])
+    print('listed', mod_id, entry['version'], 'for client', entry['client'], entry['size'])
 
 
 def main():

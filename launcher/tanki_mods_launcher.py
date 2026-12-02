@@ -36,7 +36,7 @@ import zipfile
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-VERSION = '1.5.0'
+VERSION = '1.6.0'
 REPO = 'f0rmat1k/tanki-mods'
 MANIFEST_URL = 'https://raw.githubusercontent.com/%s/main/manifest.json' % REPO
 RELEASES_URL = 'https://github.com/%s/releases' % REPO
@@ -395,13 +395,45 @@ def with_requirements(manifest, selected):
 
 
 def installed_version(state, mods_dir, mod_id):
-    """The version the launcher installed, else the newest <id>_<version>.mtmod put there by hand."""
-    have = state.get(mod_id, {}).get('version')
-    if not have and mods_dir:
-        names = files_of(mods_dir, mod_id)
-        versions = [n[len(mod_id) + 1:-len('.mtmod')] for n in names]
-        have = max(versions, key=version_key) if versions else None
-    return have
+    """The version in this client's mods folder: the one the launcher installed if its file is
+    there, else the newest <id>_<version>.mtmod put there by hand. installed.json alone is not
+    enough: after a game update the mods folder is a new, empty one (mods/<new version>)."""
+    names = files_of(mods_dir, mod_id) if mods_dir else []
+    mine = state.get(mod_id, {})
+    if mine.get('version') and mine.get('file') in names:
+        return mine['version']
+    versions = [n[len(mod_id) + 1:-len('.mtmod')] for n in names]
+    return max(versions, key=version_key) if versions else None
+
+
+def fits_client(mod, client):
+    """A third-party archive is built for one client version (mod['client'], read from its
+    mods/<version> folder by release.py): put into another one it can take the game down (XVM's
+    own copies of the game's interface files). None in the manifest: not known, allowed."""
+    return not mod.get('client') or not client or mod['client'] == client
+
+
+def copy_from_other_client(game, client, mod, target, log):
+    """After a game update: the same file (size and SHA-256) from another client's mods folder,
+    copied instead of downloaded again (penmap's data is 400 MB). True if it was."""
+    import shutil
+    root = os.path.join(game, 'mods')
+    try:
+        others = [d for d in os.listdir(root) if d != client and re.match(r'^\d+(\.\d+)+$', d)]
+    except OSError:
+        return False
+    for d in sorted(others, key=version_key, reverse=True):
+        src = os.path.join(root, d, mod['file'])
+        if not os.path.isfile(src) or os.path.getsize(src) != mod['size']:
+            continue
+        if file_sha256(src) != mod['sha256']:
+            continue
+        tmp = target + '.part'
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, target)
+        log(u'%s %s взят из папки игры %s' % (mod['name'], mod['version'], d))
+        return True
+    return False
 
 
 def apply_changes(game, manifest, selected, log, progress, clean_old=False):
@@ -415,6 +447,10 @@ def apply_changes(game, manifest, selected, log, progress, clean_old=False):
     for mod_id, mod in sorted(manifest['mods'].items()):
         if mod.get('kind') == 'zip':
             if selected.get(mod_id):
+                if not fits_client(mod, client):
+                    log(u'%s %s сделан для игры %s, а у вас %s: не ставлю, пока не выйдет '
+                        u'версия для неё' % (mod['name'], mod['version'], mod['client'], client))
+                    continue
                 install_zip_mod(game, mods_dir, client, mod, log, progress)
                 state[mod_id] = {'version': package_version(mods_dir, mod['package'])}
             continue
@@ -431,6 +467,11 @@ def apply_changes(game, manifest, selected, log, progress, clean_old=False):
             # put there by hand or by an older launcher: trust it only if it is the same file
             same_file = file_sha256(target) == mod['sha256']
         up_to_date = same_file
+        if not up_to_date and copy_from_other_client(game, client, mod, target, log):
+            for f in present:
+                if f != mod['file']:
+                    os.remove(os.path.join(mods_dir, f))
+            up_to_date = True
         if not up_to_date:
             log(u'Скачиваю %s %s…' % (mod['name'], mod['version']))
             fd, tmp = tempfile.mkstemp(suffix='.part', dir=mods_dir)   # not *.mtmod: the game would load it
@@ -450,6 +491,7 @@ def apply_changes(game, manifest, selected, log, progress, clean_old=False):
         state[mod_id] = {'version': mod['version'], 'file': mod['file']}
     if clean_old:
         move_aside(game, mods_dir, old_versions(mods_dir), log)
+    state['_client'] = client
     save_json(state_file, state)
     return state
 
@@ -483,7 +525,8 @@ DANGER = '#F0A39A'
 DANGER_BORDER = '#5A3530'
 LOG_BG = '#0C0E10'
 LOG_TIME = '#6F7A80'
-CHIPS = {'ok': ('#1C2A1B', '#8BD17C'), 'upd': ('#2E2412', '#F2B84F'), 'new': ('#22282C', '#AEB6BB')}
+CHIPS = {'ok': ('#1C2A1B', '#8BD17C'), 'upd': ('#2E2412', '#F2B84F'), 'new': ('#22282C', '#AEB6BB'),
+         'nofit': ('#2E1A18', '#E8857A')}
 
 FONT_BODY = ('Segoe UI', 10)
 FONT_SMALL = ('Segoe UI', 9)
@@ -506,6 +549,8 @@ def px(n):
 
 def status_text(info):
     have, version = info['have'], info['mod']['version']
+    if info['st'] == 'nofit':
+        return u'Ждём версию для вашей игры · есть %s для %s' % (version, info['mod']['client'])
     if info['st'] == 'ok':
         return u'Установлен %s' % have
     if info['st'] == 'upd':
@@ -947,9 +992,14 @@ class Launcher(tk.Tk):
         game = self.game.get()
         state = load_json(installed_path(game), {}) if is_game_dir(game) else {}
         try:
-            mods_dir = client_dirs(game)[0] if is_game_dir(game) else None
+            mods_dir, client = client_dirs(game) if is_game_dir(game) else (None, None)
         except (OSError, RuntimeError, ET.ParseError):
-            mods_dir = None
+            mods_dir, client = None, None
+        if client and state.get('_client') and state['_client'] != client \
+                and getattr(self, 'client_noted', None) != client:
+            self.client_noted = client
+            self.events.put(('log', u'Игра обновилась до %s: моды ставятся в её новую папку заново. '
+                                    u'Нажмите «Обновить».' % client))
         chosen = self.settings.get('selected', {})
         # ours first, then third-party ones
         order = sorted(self.manifest['mods'].items(),
@@ -973,7 +1023,10 @@ class Launcher(tk.Tk):
                     installed_version(state, mods_dir, dep_id) or '0')
                 < version_key(self.manifest['mods'][dep_id]['version'])
                 for dep_id in mod.get('requires', ()))
-            if not have:
+            if third_party and not fits_client(mod, client) and (
+                    not have or version_key(have) <= version_key(mod['version'])):
+                st = 'nofit'
+            elif not have:
                 st = 'new'
             elif version_key(have) < version_key(mod['version']) or deps_behind:
                 st = 'upd'
@@ -984,7 +1037,7 @@ class Launcher(tk.Tk):
 
     def _visible(self):
         if self.filter == 'inst':
-            return [i for i in self.infos if i['st'] != 'new']
+            return [i for i in self.infos if i['st'] not in ('new', 'nofit')]
         if self.filter == 'upd':
             return [i for i in self.infos if i['st'] == 'upd']
         return list(self.infos)
@@ -1095,7 +1148,8 @@ class Launcher(tk.Tk):
         self._refresh_banner()
 
     def _refresh_tabs(self):
-        counts = {'all': len(self.infos), 'inst': len([i for i in self.infos if i['st'] != 'new']),
+        counts = {'all': len(self.infos),
+                  'inst': len([i for i in self.infos if i['st'] not in ('new', 'nofit')]),
                   'upd': len([i for i in self.infos if i['st'] == 'upd'])}
         for key, (t, label) in self.tabs.items():
             on = key == self.filter
