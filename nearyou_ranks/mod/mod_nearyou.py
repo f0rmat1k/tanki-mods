@@ -33,7 +33,7 @@ import ResMgr
 from gui.mods import nearyou_data
 from gui.mods import nearyou_xvm
 
-__version__ = '0.4.0'
+__version__ = '0.4.1'
 
 CONFIG_DIR = os.path.join('mods', 'configs', 'nearyou')
 DEFAULTS = {
@@ -64,6 +64,9 @@ DIFFICULTY_WORD = {'easy': u'низкая', 'medium': u'средняя', 'hard':
 # the game's text_styles.main, the style of the role line in the tooltip header
 TOOLTIP_STYLE = u"<font face='$FieldFont' size='14' color='#A39D8C'>%s</font>"
 TOOLTIP_TEXT_OFFSET = 101   # HeaderBlockConstructor's leftOffset: text right of the class icon
+# the gap the game leaves between two lines of the tooltip header: the bottom padding of one plus
+# the top padding of the next (1.46: role 9, preferential -11; 1.47: role -4, difficulty 2)
+HEADER_LINE_GAP = -2
 
 
 def log(*args):
@@ -277,10 +280,16 @@ class NearYou(object):
             return block
         from gui.shared.tooltips import formatters
         lines = block[0]['data']['blocksData']
-        # the same paddings as the game's role and "preferential" lines
-        top = -9 if len(lines) == 1 else -11
+        if len(lines) == 1:
+            top, bottom = -9, 9       # right under the name, like the game's role line
+        else:
+            # under the last line, as far from it as the game's lines are from each other; the
+            # paddings changed from client to client (the role line's bottom: 9 in 1.46, -4 in
+            # 1.47, where the line went over the role line), so they are taken from that line
+            bottom = (lines[-1].get('padding') or {}).get('bottom', 9)
+            top = HEADER_LINE_GAP - bottom
         lines.append(formatters.packTextBlockData(line.encode('utf-8'), padding=formatters.packPadding(
-            top=top, left=TOOLTIP_TEXT_OFFSET, bottom=9)))
+            top=top, left=TOOLTIP_TEXT_OFFSET, bottom=bottom)))
         return block
 
     def decorate_research_node(self, node, data):

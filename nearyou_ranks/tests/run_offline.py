@@ -125,13 +125,14 @@ def packPadding(top=0, left=0, bottom=0, right=0):
 
 
 class HeaderBlockConstructor(object):
-    def __init__(self, vehicle, role=False):
-        self.vehicle, self.role = vehicle, role
+    def __init__(self, vehicle, role=False, role_bottom=9):
+        self.vehicle, self.role, self.role_bottom = vehicle, role, role_bottom
 
     def construct(self):
         lines = [packTextBlockData('title')]
-        if self.role:
-            lines.append(packTextBlockData('role', padding=packPadding(top=-9, left=101, bottom=9)))
+        if self.role:   # its bottom padding: 9 in client 1.46, -4 in 1.47
+            lines.append(packTextBlockData('role', padding=packPadding(top=-9, left=101,
+                                                                       bottom=self.role_bottom)))
         return [{'linkage': 'BuildUp', 'data': {'blocksData': lines}}]
 
 
@@ -234,7 +235,9 @@ assert line['data']['text'] == (u"<font face='$FieldFont' size='14' color='#A39D
                                  u"низкая</font></font>").encode('utf-8'), line
 assert line['padding'] == packPadding(top=-9, left=101, bottom=9)
 with_role = HeaderBlockConstructor(maus, role=True).construct()[0]['data']['blocksData']
-assert len(with_role) == 3 and with_role[2]['padding']['top'] == -11
+assert len(with_role) == 3 and with_role[2]['padding']['top'] == -11     and with_role[2]['padding']['bottom'] == 9, 'client 1.46: as before'
+with_role = HeaderBlockConstructor(maus, role=True, role_bottom=-4).construct()[0]['data']['blocksData']
+assert with_role[2]['padding']['top'] == 2 and with_role[2]['padding']['bottom'] == -4,     'client 1.47: as far under the role line as the game puts its difficulty line'
 assert len(HeaderBlockConstructor(lt).construct()[0]['data']['blocksData']) == 1, 'unrated vehicle'
 ny.cfg['tooltip'] = False
 assert len(HeaderBlockConstructor(is7).construct()[0]['data']['blocksData']) == 1
