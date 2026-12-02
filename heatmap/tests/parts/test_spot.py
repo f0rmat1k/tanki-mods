@@ -66,7 +66,7 @@ ENTITIES[spotter.id] = spotter
 use_map('open_field', [])
 g.cfg['debug'] = True
 # the heatmap off: the light does without it, and the rays counted below are the light's
-g.apply_settings({'spot_light': True, 'enabled': False})
+g.apply_settings({'spot_light': True, 'fire_count': True, 'enabled': False})
 
 
 def light():
@@ -149,6 +149,39 @@ check(abs(n.position[0] + n.width / 1920.0 - (c.position[0] + c.width / 1920.0))
 check([hm.count_rgb(k) for k in (0, 1, 2, 3, 7)] ==
       [(150, 150, 150), (70, 230, 80), (70, 230, 80), (235, 60, 50), (235, 60, 50)],
       'grey for none, green for one or two, red for three and more')
+
+
+def png_colours(path):
+    """The colours of the solid pixels of one of the mod's PNGs (RGBA rows, no filter)."""
+    import struct as _s
+    import zlib as _z
+    data = open(path, 'rb').read()
+    p, idat, w = 8, b'', 0
+    while p < len(data):
+        n = _s.unpack('>I', data[p:p + 4])[0]
+        tag, body = data[p + 4:p + 8], data[p + 8:p + 8 + n]
+        if tag == b'IHDR':
+            w = _s.unpack('>I', body[:4])[0]
+        elif tag == b'IDAT':
+            idat += body
+        p += 12 + n
+    raw = bytearray(_z.decompress(idat))
+    row = 1 + 4 * w
+    out = set()
+    for r in xrange(len(raw) // row):
+        for i in xrange(w):
+            o = r * row + 1 + 4 * i
+            if raw[o + 3] == 255:
+                out.add((raw[o], raw[o + 1], raw[o + 2]))
+    return out
+
+
+# the pictures themselves have those colours: the number of 1 is green, of 3 red, of 0 grey
+for k, rgb in ((1, (70, 230, 80)), (3, (235, 60, 50)), (0, (150, 150, 150))):
+    tex = g.spot._picture(g.spot.count_tex, k, 'hm_count_%d_%d.png' % (k, os.getpid()),
+                          lambda k=k: hm.number_png(str(k), 72, hm.count_rgb(k)))[0]
+    colours = png_colours(os.path.join(CACHE, tex.split('/')[-1]))
+    check(colours == set([rgb]), 'the picture of %d is drawn in %r (%r)' % (k, rgb, colours))
 with open(os.path.join(CACHE, n.textureName.split('/')[-1]), 'rb') as f:
     open(os.path.join(OUT, 'spot_count_1.png'), 'wb').write(f.read())
 WALL['x'] = 5.0
@@ -208,18 +241,34 @@ frames(50)
 check(WALL['calls'] == calls, 'nothing moved: no new rays (%d)' % (WALL['calls'] - calls))
 frames(100)
 check(WALL['calls'] > calls, 'but again after a second')
-# off and on
-check(light() == 2, 'red before turning it off')
+# the light and the count each on and off by itself
+check(light() == 2 and in_line() == 1, 'red and 1 before turning the light off')
+count_at = tuple(g.spot.count_comp.position)
 g.apply_settings({'spot_light': False})
-frames(5)
-check(not g.spot.comp.visible and not g.spot.found, 'off: no light, no looks')
+frames(30)
+check(not g.spot.comp.visible and in_line() == 1
+      and tuple(g.spot.count_comp.position) == count_at,
+      'the light off: the count stays where it was')
+check(g.spot.found and all(f[0] == 0 for f in g.spot.found.values()),
+      'and nothing of the light is worked out')
+g.apply_settings({'fire_count': False})
+frames(30)
+check(not g.spot.comp.visible and not g.spot.count_comp.visible and not g.spot.found,
+      'both off: nothing shown, no looks')
 g.apply_settings({'spot_light': True})
-frames(5)
+frames(30)
+check(light() == 2 and not g.spot.count_comp.visible, 'the light alone: red, no count')
+g.apply_settings({'fire_count': True})
+frames(30)
+check(light() == 2 and in_line() == 1, 'both again')
 game.handleKeyEvent(PANEL_KEY)
 check(click(('toggle', 'spot_light')) is True and g.cfg['spot_light'] is False
-      and saved()['spot_light'] is False, 'the panel turns it off')
+      and saved()['spot_light'] is False, 'the panel turns the light off')
+check(click(('toggle', 'fire_count')) is True and g.cfg['fire_count'] is False
+      and saved()['fire_count'] is False, 'and the count, on a row of its own')
 panel_png('panel_spot.png')
-check(click(('toggle', 'spot_light')) is True and g.cfg['spot_light'] is True, 'and on')
+check(click(('toggle', 'spot_light')) is True and g.cfg['spot_light'] is True
+      and click(('toggle', 'fire_count')) is True and g.cfg['fire_count'] is True, 'and on')
 game.handleKeyEvent(KeyEvent(1))
 del ENTITIES[spotter.id]
 frames(5)

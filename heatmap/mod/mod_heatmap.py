@@ -104,7 +104,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.6.1'
+__version__ = '1.7.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -152,6 +152,8 @@ DEFAULTS = {
     'marks_raise': 75,        # pixels (on a screen 1080 lines high) the "!" and the drum number
                               # stand over the top of the vehicle: above the game's marker
     'spot_light': True,       # a light over the ammo panel: would a shot now get you spotted
+    'fire_count': True,       # over it (or its place): how many enemies your gun has a clear
+                              # line to, green for 1-2, red for 3 and more
     'spot_view_min': 1.0,     # the enemies' view range, times the base of their turret: the
     'spot_view_max': 1.3,     # least (red: spotted even so) and the most (green: not even so)
     'spot_bush': 0.5,         # concealment a tree or a bush on the sight line gives
@@ -1148,7 +1150,7 @@ LEGEND = (('pen', u'пробитие'), ('marginal', u'на грани'), ('no_p
 # what "defaults" in the panel puts back
 PANEL_DEFAULTS = ('enabled', 'quality') + TUNING_KEYS + ('alpha', 'hide_covered',
                   'best_point', 'show_allies', 'show_all_visible', 'xray', 'threat_marks',
-                  'clip_marks', 'spot_light')
+                  'clip_marks', 'spot_light', 'fire_count')
 TRANSPARENCY_STEP = 5     # percent
 
 
@@ -1268,7 +1270,7 @@ def render_panel(cfg, res, font, measured=None):
     W, PAD, ROW = PANEL_W, P_PAD, P_ROW
     th = font.height if font is not None else 14
     width = font.width if font is not None else (lambda text: 0)
-    h = P_HEADER + 8 + ROW * 12 + P_HINT_ROW + P_FOOTER
+    h = P_HEADER + 8 + ROW * 13 + P_HINT_ROW + P_FOOTER
     c = Canvas(W, h, P_BG)
     hits = []
 
@@ -1378,6 +1380,8 @@ def render_panel(cfg, res, font, measured=None):
     toggle(y, 'clip_marks', u'Сколько осталось в барабане у врагов')
     y += ROW
     toggle(y, 'spot_light', u'Светофор: засветят ли при выстреле')
+    y += ROW
+    toggle(y, 'fire_count', u'Счётчик врагов на линии огня')
     y += ROW
 
     y += 8
@@ -3105,11 +3109,17 @@ def spot_level(eye, points, camo, view_lo, view_hi, bush, flora, blocked):
     return level
 
 
+def light_size(lamp):
+    """(w, h) in pixels of the light with lamps `lamp` pixels wide."""
+    pad = max(2, lamp // 4)
+    return 3 * lamp + 4 * pad, lamp + 2 * pad
+
+
 def light_png(lamp, lit):
     """The light: three lamps (red, yellow, green) in a dark box, the one of level `lit` on
     (2 red, 1 yellow, 0 green; None: all off); (png, w, h)."""
     pad = max(2, lamp // 4)
-    w, h = 3 * lamp + 4 * pad, lamp + 2 * pad
+    w, h = light_size(lamp)
     c = Canvas(w, h, (0, 0, 0, 0))
     c.rect(1, 0, w - 1, h, (16, 16, 16, 210))
     c.rect(0, 1, w, h - 1, (16, 16, 16, 210))
@@ -3129,7 +3139,9 @@ def light_png(lamp, lit):
 class SpotLight(object):
     """A light over the ammo panel: would a shot now get the player spotted by an enemy it
     can see? Over it, how many of the enemies on the map (spotted, alive) the player's gun has
-    a clear straight line to (_in_line). Red: yes, even by an enemy whose view range is only spot_view_min times the
+    a clear straight line to (_in_line). Each of the two is turned on and off by itself
+    (spot_light, fire_count); the count stays over the light's place with the light off, and
+    then nothing of the light is worked out. Red: yes, even by an enemy whose view range is only spot_view_min times the
     base of its turret; yellow: by one with spot_view_max times; green: by none of them.
 
     The rule (constants.VISIBILITY; the hangar's figures, items/utils.getInvisibility): an
@@ -3157,6 +3169,7 @@ class SpotLight(object):
         self.placed = None        # (lit, count, screen, place) the pictures were put for
         self.count_comp = None    # the number of enemies in the line of fire, over the light
         self.count_tex = {}       # how many -> (texture, w, h)
+        self.mode = None          # (light on, count on) the looks in self.found were made for
 
     def prepare(self, player):
         """At the start of a battle: the trees and bushes of the map, once a map."""
@@ -3195,6 +3208,7 @@ class SpotLight(object):
                 c.visible = False
         self.lit = _MISSING
         self.placed = None
+        self.mode = None
 
     def destroy(self):
         """The end of a battle: the folder with the pictures is emptied."""
@@ -3210,6 +3224,7 @@ class SpotLight(object):
         self.count_tex.clear()
         self.lit = _MISSING
         self.placed = None
+        self.mode = None
 
     def _setting(self, key, lowest, highest):
         try:
@@ -3254,21 +3269,26 @@ class SpotLight(object):
             out.append((p.x, p.y, p.z))
         return out
 
-    def frame(self, player, now, enemies, budget=SPOT_SLICE):
-        """Look at the enemies (ThreatMarks._enemies) for `budget` seconds and show the light."""
-        self.prepare(player)      # turned on during a battle: the map is read now
+    def frame(self, player, now, enemies, budget=SPOT_SLICE, light=True, count=True):
+        """Look at the enemies (ThreatMarks._enemies) for `budget` seconds and show the light
+        (if `light`) and the count over it (if `count`)."""
+        if light:
+            self.prepare(player)      # turned on during a battle: the map is read now
+        if (light, count) != self.mode:
+            self.found.clear()        # made without what is wanted now
+            self.mode = (light, count)
         my_id = getattr(player, 'playerVehicleID', None)
         me = BigWorld.entities.get(my_id) if my_id is not None else None
         for eid in list(self.found):
             if eid not in enemies:
                 del self.found[eid]
         if me is not None and enemies:
-            self._work(player, me, enemies, now, budget)
+            self._work(player, me, enemies, now, budget, light, count)
         levels = [f[0] for f in self.found.values()]
         self._show(max(levels) if levels else None,
-                   sum(1 for f in self.found.values() if f[4]))
+                   sum(1 for f in self.found.values() if f[4]), light, count)
 
-    def _work(self, player, me, enemies, now, budget):
+    def _work(self, player, me, enemies, now, budget, light=True, count=True):
         deadline = time.clock() + budget
         points = None
         camo = view_min = view_max = bush = None
@@ -3283,7 +3303,7 @@ class SpotLight(object):
             if points is None:
                 points = self.points(me)
                 gun = _gun_point(me)
-                camo = self.camo(player)
+                camo = self.camo(player) if light else 0.0
                 view_min = self._setting('spot_view_min', 0.5, 2.0)
                 view_max = max(view_min, self._setting('spot_view_max', 0.5, 2.0))
                 bush = self._setting('spot_bush', 0.0, 1.0)
@@ -3299,10 +3319,13 @@ class SpotLight(object):
                     and not self._moved(f[2], key)):
                 self.found[eid] = (f[0], now, f[2], f[3], f[4])
                 continue
-            hit = self._in_line(gun, enemy, me.id)
-            level = spot_level(eye, points, camo, min(VIS_MAX, base * view_min),
-                               min(VIS_MAX, base * view_max), bush, self.flora, self._blocked)
-            if self.owner.cfg['debug'] and (f is None or f[0] != level):
+            hit = self._in_line(gun, enemy, me.id) if count else False
+            level = 0
+            if light:
+                level = spot_level(eye, points, camo, min(VIS_MAX, base * view_min),
+                                   min(VIS_MAX, base * view_max), bush, self.flora,
+                                   self._blocked)
+            if light and self.owner.cfg['debug'] and (f is None or f[0] != level):
                 log('spot light: %s %.0f m away, view %.0f-%.0f m, camo at shot %.2f: %s'
                     % (getattr(getattr(enemy.typeDescriptor, 'type', None), 'name', eid),
                        math.sqrt(sum((eye[k] - points[4][k]) ** 2 for k in xrange(3))),
@@ -3376,15 +3399,33 @@ class SpotLight(object):
             got = store[key] = (tex, w, h)
         return got
 
-    def _show(self, lit, count=0):
+    def _show(self, lit, count=0, light=True, count_on=True):
         """The light with level `lit` on (None: all off), where the settings put it, and over it
-        `count`: the enemies in the line of fire."""
+        `count`: the enemies in the line of fire; each only if it is on (light, count_on), the
+        count over the light's place either way."""
         owner = self.owner
         sw, sh = GUI.screenResolution()[:2]
-        place = (lit, count, sw, sh, owner.cfg.get('spot_light_x'),
+        place = (lit, count, light, count_on, sw, sh, owner.cfg.get('spot_light_x'),
                  owner.cfg.get('spot_light_y'))
         if place == self.placed:
             return        # as it is on the screen already: no calls into the engine
+        k = sh / 1080.0
+        w, h = light_size(max(8, int(round(LIGHT_LAMP * k))))
+        x = sw * 0.5 + self._setting('spot_light_x', -5000.0, 5000.0) * k - w * 0.5
+        bottom = sh - self._setting('spot_light_y', 0.0, 5000.0) * k
+        if light:
+            self._show_light(lit, x, bottom, sw, sh)
+        elif self.comp is not None:
+            self.comp.visible = False
+        if count_on:
+            self._show_count(count, x + w * 0.5, bottom - h - COUNT_GAP * k, sw, sh, k)
+        elif self.count_comp is not None:
+            self.count_comp.visible = False
+        self.placed = place
+
+    def _show_light(self, lit, x, bottom, sw, sh):
+        """The light's picture, its left at pixel x and its bottom at pixel row `bottom`."""
+        owner = self.owner
         got = self.tex.get(lit)
         if got is None:
             png, w, h = light_png(max(8, int(round(LIGHT_LAMP * sh / 1080.0))), lit)
@@ -3404,13 +3445,13 @@ class SpotLight(object):
         elif lit != self.lit:
             c.textureName = tex
         self.lit = lit
-        k = sh / 1080.0
-        x = sw * 0.5 + self._setting('spot_light_x', -5000.0, 5000.0) * k - w * 0.5
-        bottom = sh - self._setting('spot_light_y', 0.0, 5000.0) * k
         c.width, c.height = w, h
         c.position = (x / sw * 2.0 - 1.0, 1.0 - (bottom - h) / sh * 2.0, LIGHT_Z)
         c.visible = True
-        # the number of the enemies in the line of fire, over its middle
+
+    def _show_count(self, count, middle, bottom, sw, sh, k):
+        """The number of the enemies in the line of fire, its middle at pixel column `middle`
+        and its bottom at pixel row `bottom`, coloured by count_rgb."""
         ctex, cw, ch = self._picture(
             self.count_tex, count, 'hm_count_%d_%d.png' % (count, os.getpid()),
             lambda: number_png(str(count), max(10, int(round(COUNT_HEIGHT * k))),
@@ -3421,10 +3462,9 @@ class SpotLight(object):
         else:
             n.textureName = ctex
         n.width, n.height = cw, ch
-        top = bottom - h - COUNT_GAP * k
-        n.position = ((x + (w - cw) * 0.5) / sw * 2.0 - 1.0, 1.0 - (top - ch) / sh * 2.0, LIGHT_Z)
+        n.position = ((middle - cw * 0.5) / sw * 2.0 - 1.0, 1.0 - (bottom - ch) / sh * 2.0,
+                      LIGHT_Z)
         n.visible = True
-        self.placed = place
 
 
 # ---- the mod ----
@@ -4475,7 +4515,8 @@ class Heatmap(object):
         threats, clips = self._marks_on(player)
         if not (threats or clips):
             self.threats.clear()
-        spot = self._spot_on(player)
+        light, count = self._spot_on(player)
+        spot = light or count
         if not spot:
             self.spot.clear()
         enemies = ThreatMarks._enemies(player) if threats or clips or spot else None
@@ -4494,7 +4535,7 @@ class Heatmap(object):
                     threats, clips, enemies)
             if spot:
                 self.spot.frame(player, BigWorld.time(), enemies,
-                                self._left(frame_end, SPOT_FLOOR, SPOT_SLICE))
+                                self._left(frame_end, SPOT_FLOOR, SPOT_SLICE), light, count)
             return 0.0 if active else OFF_PERIOD
         now = BigWorld.time()
         if self.last_frame is not None and 0.0 < now - self.last_frame < 0.25:
@@ -4608,7 +4649,8 @@ class Heatmap(object):
         t_marks = time.clock()
         # the light: would a shot now get the player spotted
         if spot:
-            self.spot.frame(player, now, enemies, self._left(frame_end, SPOT_FLOOR, SPOT_SLICE))
+            self.spot.frame(player, now, enemies, self._left(frame_end, SPOT_FLOOR, SPOT_SLICE),
+                            light, count)
         if cfg['debug']:
             self._profile(now, (frame_start, t_heat, t_maps, t_marks, time.clock()))
         if target is not None or sec_active or xray_active or threat_active:
@@ -4629,14 +4671,17 @@ class Heatmap(object):
         return threats, clips
 
     def _spot_on(self, player):
-        """Whether the spot light is shown: on in the settings, the player alive in battle and
-        the interface shown."""
-        if not self.cfg.get('spot_light') or not self.cache_ready:
-            return False
+        """(the spot light, the count of the enemies in the line of fire): whether each is
+        shown: on in the settings, the player alive in battle and the interface shown."""
+        light, count = bool(self.cfg.get('spot_light')), bool(self.cfg.get('fire_count'))
+        if not (light or count) or not self.cache_ready:
+            return False, False
         if not isinstance(player, PlayerAvatar) or not getattr(player, 'isVehicleAlive', False):
-            return False
+            return False, False
         handler = getattr(player, 'inputHandler', None)
-        return handler is not None and bool(getattr(handler, 'isGuiVisible', True))
+        if handler is None or not getattr(handler, 'isGuiVisible', True):
+            return False, False
+        return light, count
 
     def store_camo(self, vehicle):
         """In the hangar: the concealment of the vehicle shown, with its crew, equipment and
@@ -4831,10 +4876,12 @@ class Heatmap(object):
             if self.pic is not None:
                 self.pic = self.pic[:3] + (None,)
             self._hide_mark()
-        # invalidate secondary and xray overlays and the threat marks on any settings change
+        # invalidate secondary and xray overlays, the threat marks and the light's looks on any
+        # settings change (spot_view_*, spot_bush)
         self._drop_secondaries()
         self._drop_xrays()
         self.threats.clear()
+        self.spot.clear()
         if not cfg['enabled']:
             self._drop()
         elif self.in_battle and self.tick_cb is None:
