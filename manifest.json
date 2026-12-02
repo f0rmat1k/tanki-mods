@@ -64,6 +64,19 @@
       "url": "https://github.com/f0rmat1k/tanki-mods/releases/download/heatmap-v1.6.1/heatmap_1.6.1.mtmod",
       "version": "1.6.1"
     },
+    "izeberg.modssettingsapi": {
+      "description": "Окно настроек модов в ангаре (IzeBerg). Нужно многим модам: без него их настройки не открываются",
+      "dirs": [],
+      "file": "izeberg.modssettingsapi_1.7.1.mtmod",
+      "library": true,
+      "name": "ModsSettingsAPI",
+      "page": "https://github.com/IzeBerg/modssettingsapi/releases",
+      "sha256": "439c0ed636ca8925a7029ceedb007d872b7bc7df16d41712e22b1a95083c239b",
+      "size": 162637,
+      "source": "github.com/IzeBerg/modssettingsapi",
+      "url": "https://github.com/izeberg/modssettingsapi/releases/download/1.7.1/izeberg.modssettingsapi_1.7.1.mtmod",
+      "version": "1.7.1"
+    },
     "nearyou_ranks": {
       "description": "Ранг и сложность танка из тир-листа Near_You в карусели ангара; фильтр в поиске: #S, #A+, #лёгкий",
       "dirs": [],
