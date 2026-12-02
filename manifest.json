@@ -123,17 +123,18 @@
       "version": "0.2.1"
     },
     "xvm": {
+      "client": "1.47.0.0",
       "description": "Оленемер, расширенные маркеры, карусель и многое другое.",
-      "file": "xvm_14.0.0_0004_master_ae00c2ff8f87aae7cb8e2571e2d124a7ce307098.zip",
+      "file": "xvm_14.0.0_0020_master_0ea34646b34004b6843d6d358ccd8b43a2cd05e7.zip",
       "kind": "zip",
       "name": "XVM",
       "package": "com.modxvm.xvm",
       "page": "https://modxvm.com/ru/%D1%81%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C-xvm/",
-      "sha256": "8335f9c8c4f83b46f5e8d1649fd6d081dac0329e73edbee8d00c6210b8dc8673",
-      "size": 26018440,
+      "sha256": "54c482118c4cbb026d2206a13014a93f2a3f9ecc875a6a62ffeca8e2458e75e2",
+      "size": 26075931,
       "source": "modxvm.com",
-      "url": "https://nightly.modxvm.com/download/master/xvm_14.0.0_0004_master_ae00c2ff8f87aae7cb8e2571e2d124a7ce307098.zip",
-      "version": "14.0.0.0004",
+      "url": "https://nightly.modxvm.com/download/master/xvm_14.0.0_0020_master_0ea34646b34004b6843d6d358ccd8b43a2cd05e7.zip",
+      "version": "14.0.0.0020",
       "zip_root": "lesta"
     }
   },
