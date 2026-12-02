@@ -57,12 +57,12 @@
       "dirs": [
         "res_mods/{client}/mods/heatmap_cache"
       ],
-      "file": "heatmap_1.7.0.mtmod",
+      "file": "heatmap_1.8.0.mtmod",
       "name": "Тепловая карта пробития",
-      "sha256": "61067826614f4e69f8a138fde07142049a96f97c86f5b9bbb64d293293475bc3",
-      "size": 215997,
-      "url": "https://github.com/f0rmat1k/tanki-mods/releases/download/heatmap-v1.7.0/heatmap_1.7.0.mtmod",
-      "version": "1.7.0"
+      "sha256": "0f0d79deba682145d08c85e3a7c5a7e321c9c93458b6b7d7b22e7236db2e3cf4",
+      "size": 219042,
+      "url": "https://github.com/f0rmat1k/tanki-mods/releases/download/heatmap-v1.8.0/heatmap_1.8.0.mtmod",
+      "version": "1.8.0"
     },
     "izeberg.modssettingsapi": {
       "description": "Окно настроек модов в ангаре (IzeBerg). Нужно многим модам: без него их настройки не открываются",
