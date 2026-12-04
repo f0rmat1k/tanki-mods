@@ -104,7 +104,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.8.0'
+__version__ = '1.9.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -151,7 +151,8 @@ DEFAULTS = {
                               # violet for an autoreloading gun; pale when it is a guess
     'marks_raise': 75,        # pixels (on a screen 1080 lines high) the "!" and the drum number
                               # stand over the top of the vehicle: above the game's marker
-    'spot_light': True,       # a light over the ammo panel: would a shot now get you spotted
+    'aim_compass': True,      # under the count: a compass with a red line to every enemy
+                              # whose gun points at you now (the top: where the camera looks)
     'fire_count': True,       # over it (or its place): how many enemies your gun has a clear
                               # line to, green for 1-2, red for 3 and more
     'fire_area': 1600,        # pixels (on a screen 1080 lines high) across the crosshair: with
@@ -177,7 +178,7 @@ GRID_ASPECT = 0.75            # grid_h over grid_w
 # the quality presets of 0.2 - 0.5.1 as places on that scale
 OLD_QUALITY = {'low': 15, 'medium': 30, 'high': 50, 'ultra': 60, 'max': 75}
 # settings of earlier versions that are gone
-GONE_KEYS = ('smooth', 'refresh_period', 'balance', 'resolution', 'speed')
+GONE_KEYS = ('smooth', 'refresh_period', 'balance', 'resolution', 'speed', 'spot_light')
 TUNING_KEYS = ('grid_w', 'grid_h', 'min_cell_px', 'slice_ms', 'updates_per_sec')
 # (lowest, highest) a setting may be, whatever the file says
 TUNING_LIMITS = ((4, 512), (4, 512), (1.0, 64.0), (0.05, 50.0), (1.0, 30.0))
@@ -1153,7 +1154,7 @@ LEGEND = (('pen', u'пробитие'), ('marginal', u'на грани'), ('no_p
 # what "defaults" in the panel puts back
 PANEL_DEFAULTS = ('enabled', 'quality') + TUNING_KEYS + ('alpha', 'hide_covered',
                   'best_point', 'show_allies', 'show_all_visible', 'xray', 'threat_marks',
-                  'clip_marks', 'spot_light', 'fire_count')
+                  'clip_marks', 'aim_compass', 'fire_count')
 TRANSPARENCY_STEP = 5     # percent
 
 
@@ -1382,7 +1383,7 @@ def render_panel(cfg, res, font, measured=None):
     y += ROW
     toggle(y, 'clip_marks', u'Сколько осталось в барабане у врагов')
     y += ROW
-    toggle(y, 'spot_light', u'Светофор: засветят ли при выстреле')
+    toggle(y, 'aim_compass', u'Компас: кто в меня целится')
     y += ROW
     toggle(y, 'fire_count', u'Счётчик врагов на линии огня')
     y += ROW
@@ -2972,6 +2973,81 @@ def arrow_png(h, rgb, side):
     return c.png(), w, h
 
 
+COMPASS_SIZE = 150        # pixels across the compass on a screen 1080 lines high
+COMPASS_STEP = math.radians(4.0)   # directions on it are rounded to this
+AIM_TOLERANCE = math.radians(0.6)  # the gun angles come packed (yaw 10 bits, pitch 6): slack
+AIM_REACH = 3.0           # meters from the middle of the player's vehicle a gun line may pass
+COMPASS_RGB = (235, 50, 40)
+
+
+def aims_at(origin, direction, target, reach=AIM_REACH):
+    """Whether a gun at `origin` pointing along `direction` (unit) points at a vehicle whose
+    middle is `target`: the line passes within `reach` meters of it, with AIM_TOLERANCE more."""
+    vx, vy, vz = target[0] - origin[0], target[1] - origin[1], target[2] - origin[2]
+    dist = math.sqrt(vx * vx + vy * vy + vz * vz)
+    if dist < 1.0:
+        return True
+    cos = (vx * direction[0] + vy * direction[1] + vz * direction[2]) / dist
+    if cos <= 0.0:
+        return False
+    return math.acos(min(1.0, cos)) <= math.atan2(reach, dist) + AIM_TOLERANCE
+
+
+def gun_line(vehicle):
+    """(origin, unit direction) of a vehicle's gun as its model shows it (the angles the server
+    sends of a spotted vehicle, Vehicle.gunAnglesPacked), None if not known."""
+    m = Math.Matrix(vehicle.appearance.compoundModel.node('gun'))
+    d = m.applyToAxis(2)
+    n = math.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+    if n < 1e-6:
+        return None
+    p = m.translation
+    return (p.x, p.y, p.z), (d.x / n, d.y / n, d.z / n)
+
+
+def bearing(view, point):
+    """Radians from where the camera looks to the point, around the vertical: + to the right."""
+    fx, fz = view.fwd[0], view.fwd[2]
+    rx, rz = view.right[0], view.right[2]
+    vx, vz = point[0] - view.pos[0], point[2] - view.pos[2]
+    return math.atan2(vx * rx + vz * rz, vx * fx + vz * fz)
+
+
+def compass_png(size, bearings):
+    """The compass: a dark disc with a ring, a tick at the top (where the camera looks) and a red
+    line from the middle toward each bearing (radians, + clockwise); (png, w, h)."""
+    c = Canvas(size, size, (0, 0, 0, 0))
+    r = size / 2.0
+    ring = max(2, int(round(size / 50.0)))
+    for y in xrange(size):
+        dy = y + 0.5 - r
+        outer = r * r - dy * dy
+        if outer <= 0.0:
+            continue
+        half = math.sqrt(outer)
+        c.rect(int(round(r - half)), y, int(round(r + half)), y + 1, (16, 16, 16, 150))
+        inner = (r - ring) ** 2 - dy * dy
+        if inner > 0.0:
+            ih = math.sqrt(inner)
+            c.rect(int(round(r - half)), y, int(round(r - ih)), y + 1, (160, 160, 160, 235))
+            c.rect(int(round(r + ih)), y, int(round(r + half)), y + 1, (160, 160, 160, 235))
+        else:
+            c.rect(int(round(r - half)), y, int(round(r + half)), y + 1, (160, 160, 160, 235))
+    tick = max(2, int(round(size / 40.0)))
+    c.rect(int(r) - tick, 0, int(r) + tick, int(size * 0.12), (230, 230, 230, 255))
+    dot = max(2, int(round(size / 30.0)))
+    c.rect(int(r) - dot, int(r) - dot, int(r) + dot, int(r) + dot, (230, 230, 230, 255))
+    width = max(2, int(round(size / 28.0)))
+    for b in bearings:
+        sx, sy = math.sin(b), -math.cos(b)
+        steps = int(r)
+        for s in xrange(int(r * 0.22), int(r * 0.92)):
+            x, y = r + sx * s, r + sy * s
+            c.rect(int(x) - width // 2, int(y) - width // 2, int(x) + (width + 1) // 2,
+                   int(y) + (width + 1) // 2, COMPASS_RGB + (255,))
+    return c.png(), size, size
+
+
 def turn_side(view, points, half):
     """None if one of the world points is within `half` clip units of the middle of the screen
     across (in front of the camera); else 'left' or 'right': the side the camera turns to the
@@ -3217,6 +3293,8 @@ class SpotLight(object):
         self.placed = None        # (lit, count, screen, place) the pictures were put for
         self.count_comp = None    # the number of enemies in the line of fire, over the light
         self.arrow_comp = None    # beside it: the side the nearest of them is to turn to
+        self.compass_comp = None  # under it: who aims at the player
+        self.compass_files = []   # its pictures written, the newest last
         self.arrow_tex = {}       # (side, colour) -> (texture, w, h)
         self.count_tex = {}       # how many -> (texture, w, h)
         self.mode = None          # (light on, count on) the looks in self.found were made for
@@ -3253,7 +3331,7 @@ class SpotLight(object):
     def clear(self):
         """Nothing shown, nothing known (the textures stay)."""
         self.found.clear()
-        for c in (self.comp, self.count_comp, self.arrow_comp):
+        for c in (self.comp, self.count_comp, self.arrow_comp, self.compass_comp):
             if c is not None:
                 c.visible = False
         self.lit = _MISSING
@@ -3262,13 +3340,14 @@ class SpotLight(object):
 
     def destroy(self):
         """The end of a battle: the folder with the pictures is emptied."""
-        for c in (self.comp, self.count_comp, self.arrow_comp):
+        for c in (self.comp, self.count_comp, self.arrow_comp, self.compass_comp):
             if c is not None:
                 try:
                     GUI.delRoot(c)
                 except Exception:
                     pass
-        self.comp = self.count_comp = self.arrow_comp = None
+        self.comp = self.count_comp = self.arrow_comp = self.compass_comp = None
+        self.compass_files = []
         self.arrow_tex.clear()
         self.found.clear()
         self.tex.clear()
@@ -3320,9 +3399,11 @@ class SpotLight(object):
             out.append((p.x, p.y, p.z))
         return out
 
-    def frame(self, player, now, enemies, budget=SPOT_SLICE, light=True, count=True):
+    def frame(self, player, now, enemies, budget=SPOT_SLICE, light=True, count=True,
+              compass=False):
         """Look at the enemies (ThreatMarks._enemies) for `budget` seconds and show the light
-        (if `light`) and the count over it (if `count`)."""
+        (if `light`), the count over it (if `count`) and the compass (if `compass`): it takes
+        the light's place, the count over it."""
         if light:
             self.prepare(player)      # turned on during a battle: the map is read now
         if (light, count) != self.mode:
@@ -3333,7 +3414,7 @@ class SpotLight(object):
         for eid in list(self.found):
             if eid not in enemies:
                 del self.found[eid]
-        if me is not None and enemies:
+        if me is not None and enemies and (light or count):
             self._work(player, me, enemies, now, budget, light, count)
         levels = [f[0] for f in self.found.values()]
         hits = [eid for eid, f in self.found.items() if f[4]]
@@ -3351,7 +3432,33 @@ class SpotLight(object):
                     continue
             if points:
                 side = turn_side(View(), points, half)
-        self._show(max(levels) if levels else None, len(hits), light, count, side)
+        aims = self._aims(me, enemies) if compass and me is not None else ()
+        self._show(max(levels) if levels else None, len(hits), light, count, side, compass, aims)
+
+    @staticmethod
+    def _aims(me, enemies):
+        """The bearings (rounded to COMPASS_STEP, sorted) of the enemies whose guns point at the
+        player now; artillery left out: its gun points up, not at whom it shoots."""
+        try:
+            p = me.position
+            target = (p.x, p.y + 1.2, p.z)
+        except Exception:
+            return ()
+        view = None
+        out = set()
+        for enemy in enemies.values():
+            try:
+                if 'SPG' in getattr(enemy.typeDescriptor.type, 'tags', ()):
+                    continue
+                line = gun_line(enemy)
+                if line is None or not aims_at(line[0], line[1], target):
+                    continue
+                if view is None:
+                    view = View()
+                out.add(int(round(bearing(view, line[0]) / COMPASS_STEP)))
+            except Exception:
+                continue
+        return tuple(sorted(out))
 
     def _work(self, player, me, enemies, now, budget, light=True, count=True):
         deadline = time.clock() + budget
@@ -3464,24 +3571,30 @@ class SpotLight(object):
             got = store[key] = (tex, w, h)
         return got
 
-    def _show(self, lit, count=0, light=True, count_on=True, side=None):
+    def _show(self, lit, count=0, light=True, count_on=True, side=None, compass=False,
+              aims=()):
         """The light with level `lit` on (None: all off), where the settings put it, and over it
         `count`: the enemies in the line of fire; each only if it is on (light, count_on), the
-        count over the light's place either way; beside it an arrow to `side` if that is set."""
+        count over the light's place either way; beside it an arrow to `side` if that is set.
+        With `compass` the compass (aims: bearings in COMPASS_STEPs) takes the light's place."""
         owner = self.owner
         sw, sh = GUI.screenResolution()[:2]
-        place = (lit, count, light, count_on, side, sw, sh, owner.cfg.get('spot_light_x'),
-                 owner.cfg.get('spot_light_y'))
+        place = (lit, count, light, count_on, side, compass, aims, sw, sh,
+                 owner.cfg.get('spot_light_x'), owner.cfg.get('spot_light_y'))
         if place == self.placed:
             return        # as it is on the screen already: no calls into the engine
         k = sh / 1080.0
         w, h = light_size(max(8, int(round(LIGHT_LAMP * k))))
         x = sw * 0.5 + self._setting('spot_light_x', -5000.0, 5000.0) * k - w * 0.5
         bottom = sh - self._setting('spot_light_y', 0.0, 5000.0) * k
-        if light:
+        if light and not compass:
             self._show_light(lit, x, bottom, sw, sh)
         elif self.comp is not None:
             self.comp.visible = False
+        if compass:
+            h = self._show_compass(aims, x + w * 0.5, bottom, sw, sh, k)
+        elif self.compass_comp is not None:
+            self.compass_comp.visible = False
         if count_on:
             self._show_count(count, x + w * 0.5, bottom - h - COUNT_GAP * k, sw, sh, k, side)
         else:
@@ -3489,6 +3602,38 @@ class SpotLight(object):
                 if c is not None:
                     c.visible = False
         self.placed = place
+
+    def _show_compass(self, aims, middle, bottom, sw, sh, k):
+        """The compass, its middle at pixel column `middle`, its bottom at pixel row `bottom`;
+        its height in pixels."""
+        owner = self.owner
+        size = max(16, int(round(COMPASS_SIZE * k)))
+        png, w, h = compass_png(size, [a * COMPASS_STEP for a in aims])
+        name = 'hm_compass_%d_%d.png' % (os.getpid(), len(self.compass_files) and
+                                         int(self.compass_files[-1].split('_')[-1][:-4]) + 1)
+        with open(os.path.join(owner.cache_dir, name), 'wb') as f:
+            f.write(png)
+        self.compass_files.append(name)
+        while len(self.compass_files) > 3:       # the one before may still be loading
+            try:
+                os.remove(os.path.join(owner.cache_dir, self.compass_files.pop(0)))
+            except OSError:
+                pass
+        tex = '%s/%s' % (owner.cache_vfs, name)
+        try:
+            ResMgr.purge(tex)
+        except Exception:
+            pass
+        c = self.compass_comp
+        if c is None:
+            c = self.compass_comp = ThreatMarks._new_comp(tex)
+        else:
+            c.textureName = tex
+        c.width, c.height = w, h
+        c.position = ((middle - w * 0.5) / sw * 2.0 - 1.0, 1.0 - (bottom - h) / sh * 2.0,
+                      LIGHT_Z)
+        c.visible = True
+        return h
 
     def _show_light(self, lit, x, bottom, sw, sh):
         """The light's picture, its left at pixel x and its bottom at pixel row `bottom`."""
@@ -4602,8 +4747,8 @@ class Heatmap(object):
         threats, clips = self._marks_on(player)
         if not (threats or clips):
             self.threats.clear()
-        light, count = self._spot_on(player)
-        spot = light or count
+        light, count, compass = self._spot_on(player)
+        spot = light or count or compass
         if not spot:
             self.spot.clear()
         enemies = ThreatMarks._enemies(player) if threats or clips or spot else None
@@ -4622,10 +4767,11 @@ class Heatmap(object):
                     threats, clips, enemies)
             if spot:
                 self.spot.frame(player, BigWorld.time(), enemies,
-                                self._left(frame_end, SPOT_FLOOR, SPOT_SLICE), light, count)
+                                self._left(frame_end, SPOT_FLOOR, SPOT_SLICE), light, count,
+                                compass)
             if active:
                 return 0.0
-            return COUNT_TICK if count else OFF_PERIOD
+            return COUNT_TICK if count or compass else OFF_PERIOD
         now = BigWorld.time()
         if self.last_frame is not None and 0.0 < now - self.last_frame < 0.25:
             dt = now - self.last_frame
@@ -4739,12 +4885,12 @@ class Heatmap(object):
         # the light: would a shot now get the player spotted
         if spot:
             self.spot.frame(player, now, enemies, self._left(frame_end, SPOT_FLOOR, SPOT_SLICE),
-                            light, count)
+                            light, count, compass)
         if cfg['debug']:
             self._profile(now, (frame_start, t_heat, t_maps, t_marks, time.clock()))
         if target is not None or sec_active or xray_active or threat_active:
             return 0.0
-        return COUNT_TICK if count else IDLE_PERIOD
+        return COUNT_TICK if count or compass else IDLE_PERIOD
 
     def _marks_on(self, player):
         """(threat marks, clip numbers): whether each is drawn: on in the settings, the
@@ -4763,14 +4909,15 @@ class Heatmap(object):
         """(the spot light, the count of the enemies in the line of fire): whether each is
         shown: on in the settings, the player alive in battle and the interface shown."""
         light, count = bool(self.cfg.get('spot_light')), bool(self.cfg.get('fire_count'))
-        if not (light or count) or not self.cache_ready:
-            return False, False
+        compass = bool(self.cfg.get('aim_compass'))
+        if not (light or count or compass) or not self.cache_ready:
+            return False, False, False
         if not isinstance(player, PlayerAvatar) or not getattr(player, 'isVehicleAlive', False):
-            return False, False
+            return False, False, False
         handler = getattr(player, 'inputHandler', None)
         if handler is None or not getattr(handler, 'isGuiVisible', True):
-            return False, False
-        return light, count
+            return False, False, False
+        return light, count, compass
 
     def store_camo(self, vehicle):
         """In the hangar: the concealment of the vehicle shown, with its crew, equipment and

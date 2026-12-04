@@ -301,20 +301,58 @@ g.apply_settings({'fire_count': True})
 frames(30)
 check(light() == 2 and in_line() == 1, 'both again')
 game.handleKeyEvent(PANEL_KEY)
-check(click(('toggle', 'spot_light')) is True and g.cfg['spot_light'] is False
-      and saved()['spot_light'] is False, 'the panel turns the light off')
+check(not [a for r, a in g.panel.hits if a == ('toggle', 'spot_light')],
+      'the light is gone from the panel')
 check(click(('toggle', 'fire_count')) is True and g.cfg['fire_count'] is False
-      and saved()['fire_count'] is False, 'and the count, on a row of its own')
+      and saved()['fire_count'] is False, 'the panel turns the count off')
+check(click(('toggle', 'aim_compass')) is True and g.cfg['aim_compass'] is True
+      and saved()['aim_compass'] is True, 'and the compass on')
 panel_png('panel_spot.png')
-check(click(('toggle', 'spot_light')) is True and g.cfg['spot_light'] is True
-      and click(('toggle', 'fire_count')) is True and g.cfg['fire_count'] is True, 'and on')
+check(click(('toggle', 'fire_count')) is True and g.cfg['fire_count'] is True, 'the count on')
 game.handleKeyEvent(KeyEvent(1))
+
+# ---- the compass: a red line to every enemy whose gun points at the player ----
+g.apply_settings({'spot_light': False})
+frames(30)
+comp_c = g.spot.compass_comp
+check(comp_c is not None and comp_c.visible and not g.spot.comp.visible,
+      'the compass in the place of the light, the light gone')
+check(g.spot.placed[6] == (0,), 'the enemy ahead aims at the player: a line straight up (%r)'
+      % (g.spot.placed[6],))
+nc = g.spot.count_comp
+check(abs((nc.position[0] + nc.width / 1920.0) - (comp_c.position[0] + comp_c.width / 1920.0))
+      < 0.01 and nc.position[1] - nc.height * 2.0 / 1080 > comp_c.position[1],
+      'the count stands over the compass')
+with open(os.path.join(CACHE, comp_c.textureName.split('/')[-1]), 'rb') as f:
+    open(os.path.join(OUT, 'compass_ahead.png'), 'wb').write(f.read())
+check(hm.COMPASS_RGB in png_colours(os.path.join(CACHE, comp_c.textureName.split('/')[-1])),
+      'the line is red')
+spotter.turret_yaw = math.radians(20.0)       # its gun turned away
+frames(10)
+check(g.spot.placed[6] == (), 'its gun turned 20 degrees off: no line')
+spotter.turret_yaw = 0.0
+STATE.cam = look_at((0.0, 6.0, -12.0), (-200.0, 1.5, 22.0))     # the camera turned left
+frames(10)
+check(len(g.spot.placed[6]) == 1 and g.spot.placed[6][0] > 10,
+      'the camera turned left: the line points right (%r steps)' % (g.spot.placed[6],))
+with open(os.path.join(CACHE, g.spot.compass_comp.textureName.split('/')[-1]), 'rb') as f:
+    open(os.path.join(OUT, 'compass_right.png'), 'wb').write(f.read())
+STATE.cam = look_at((0.0, 6.0, -12.0), (0.0, 1.5, 22.0))
+frames(10)
+check(len([f for f in os.listdir(CACHE) if f.startswith('hm_compass_')]) <= 3,
+      'the old compass pictures are removed')
+check(hm.aims_at((0.0, 2.0, 248.0), (0.0, 0.0, -1.0), (2.5, 1.2, 0.0))
+      and not hm.aims_at((0.0, 2.0, 248.0), (0.0, 0.0, -1.0), (8.0, 1.2, 0.0))
+      and not hm.aims_at((0.0, 2.0, 248.0), (0.0, 0.0, 1.0), (0.0, 1.2, 0.0)),
+      'aims_at: a line past the vehicle within 3 m, not 8 m, not away from it')
 del ENTITIES[spotter.id]
-frames(5)
-check(light() is None, 'no enemy in sight: all lamps off')
+frames(10)
+check(g.spot.compass_comp.visible and g.spot.placed[6] == (),
+      'no enemy in sight: the compass without lines')
 STATE.player.isVehicleAlive = False
 frames(40)        # with nothing to show the mod looks every 0.3 s
-check(not g.spot.comp.visible, 'the player dies: no light')
+check(not g.spot.compass_comp.visible and not g.spot.count_comp.visible,
+      'the player dies: no compass, no count')
 STATE.player.isVehicleAlive = True
 ENTITIES[spotter.id] = spotter
 

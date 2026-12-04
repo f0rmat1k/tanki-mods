@@ -55,7 +55,7 @@ CONFIG = os.path.join(ROOT, 'mods', 'configs', 'heatmap', 'heatmap.json')
 with open(CONFIG, 'w') as f:
     f.write('{"alpha": 0.5, "enabled": true, "grid_h": 32, "grid_w": 48, "hold": 1.0, '
             '"min_cell_px": 4, "slice_ms": 2.5, "margin": 0.1, "_cell_cost_us": 150, '
-            '"best_point": false, "spot_light": false, "fire_count": false}')
+            '"best_point": false, "spot_light": false, "fire_count": false, "aim_compass": false}')
 os.chdir(ROOT)
 
 
