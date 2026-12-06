@@ -104,7 +104,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.9.0'
+__version__ = '1.10.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -2949,6 +2949,7 @@ def count_rgb(count):
 
 
 ARROW_GAP = 16            # pixels between the count and the arrow beside it
+LINE_WIDTH = 3            # pixels: the lines from the arrow to the enemies it points to
 COUNT_TICK = 0.05         # seconds between looks at most while the count is on: its arrow
                           # follows the camera
 
@@ -3295,6 +3296,9 @@ class SpotLight(object):
         self.arrow_comp = None    # beside it: the side the nearest of them is to turn to
         self.compass_comp = None  # under it: who aims at the player
         self.compass_files = []   # its pictures written, the newest last
+        self.line_comps = []      # the lines from the arrow to the enemies, kept for reuse
+        self.arrow_tip = None     # (x, y) in pixels of the arrow's point while it is shown
+        self.lines_on = False     # lines on the screen now: they are moved every frame
         self.arrow_tex = {}       # (side, colour) -> (texture, w, h)
         self.count_tex = {}       # how many -> (texture, w, h)
         self.mode = None          # (light on, count on) the looks in self.found were made for
@@ -3331,22 +3335,25 @@ class SpotLight(object):
     def clear(self):
         """Nothing shown, nothing known (the textures stay)."""
         self.found.clear()
-        for c in (self.comp, self.count_comp, self.arrow_comp, self.compass_comp):
+        for c in [self.comp, self.count_comp, self.arrow_comp, self.compass_comp] + self.line_comps:
             if c is not None:
                 c.visible = False
+        self.lines_on = False
         self.lit = _MISSING
         self.placed = None
         self.mode = None
 
     def destroy(self):
         """The end of a battle: the folder with the pictures is emptied."""
-        for c in (self.comp, self.count_comp, self.arrow_comp, self.compass_comp):
+        for c in [self.comp, self.count_comp, self.arrow_comp, self.compass_comp] + self.line_comps:
             if c is not None:
                 try:
                     GUI.delRoot(c)
                 except Exception:
                     pass
         self.comp = self.count_comp = self.arrow_comp = self.compass_comp = None
+        self.line_comps = []
+        self.lines_on = False
         self.compass_files = []
         self.arrow_tex.clear()
         self.found.clear()
@@ -3434,6 +3441,62 @@ class SpotLight(object):
                 side = turn_side(View(), points, half)
         aims = self._aims(me, enemies) if compass and me is not None else ()
         self._show(max(levels) if levels else None, len(hits), light, count, side, compass, aims)
+        targets = []
+        if side is not None:
+            view = View()
+            for eid in hits:
+                try:
+                    p = enemies[eid].position
+                    point = (p.x, p.y + 1.5, p.z)
+                except Exception:
+                    continue
+                if (bearing(view, point) >= 0.0) == (side == 'right'):
+                    targets.append(view.point(point))
+        self._show_lines(side, targets, len(hits))
+
+    def _show_lines(self, side, targets, count):
+        """From the arrow's point a line to its side, as far as the farthest of `targets` (clip
+        points of the enemies in the line of fire that way; None or off the screen: to its
+        edge), and from it a line up (or down) to each of them on the screen; in the count's
+        colour."""
+        segments = []
+        a = self.arrow_comp
+        if side is not None and self.arrow_tip is not None and a is not None and a.visible:
+            sw, sh = GUI.screenResolution()[:2]
+            lw = max(2.0, round(LINE_WIDTH * sh / 1080.0))
+            tip_x, y = self.arrow_tip
+            seen, edge = [], False
+            for at in targets:
+                if at is None or not -1.0 <= at[0] <= 1.0 or not -1.0 <= at[1] <= 1.0:
+                    edge = True
+                    continue
+                seen.append(((at[0] + 1.0) * 0.5 * sw, (1.0 - at[1]) * 0.5 * sh))
+            if side == 'left':
+                end = 0.0 if edge or not seen else min(x for x, _ in seen)
+            else:
+                end = sw if edge or not seen else max(x for x, _ in seen)
+            x0, x1 = min(tip_x, end), max(tip_x, end)
+            segments.append((x0, y - lw * 0.5, x1 - x0 + lw * 0.5, lw))
+            for x, ty in seen:
+                segments.append((x - lw * 0.5, min(y, ty), lw, abs(y - ty) + lw * 0.5))
+        if segments:
+            rgb = count_rgb(count)
+            tex = self._picture(self.count_tex, ('line', rgb),
+                                'hm_line_%d_%d.png' % (COUNT_RGB.index(rgb), os.getpid()),
+                                lambda: (png_rgba(4, 4, [struct.pack('4B', *(rgb + (230,))) * 4] * 4),
+                                         4, 4))[0]
+            sw, sh = GUI.screenResolution()[:2]
+            while len(self.line_comps) < len(segments):
+                self.line_comps.append(ThreatMarks._new_comp(tex))
+            for c, (x, top, w, h) in zip(self.line_comps, segments):
+                if c.textureName != tex:
+                    c.textureName = tex
+                c.width, c.height = max(1.0, w), max(1.0, h)
+                c.position = (x / sw * 2.0 - 1.0, 1.0 - top / sh * 2.0, LIGHT_Z)
+                c.visible = True
+        for c in self.line_comps[len(segments):]:
+            c.visible = False
+        self.lines_on = bool(segments)
 
     @staticmethod
     def _aims(me, enemies):
@@ -3697,6 +3760,7 @@ class SpotLight(object):
         left = middle + cw * 0.5 + gap if side == 'right' else middle - cw * 0.5 - gap - aw
         a.position = (left / sw * 2.0 - 1.0, 1.0 - (bottom - ah) / sh * 2.0, LIGHT_Z)
         a.visible = True
+        self.arrow_tip = (left + aw if side == 'right' else left, bottom - ah * 0.5)
 
 
 # ---- the mod ----
@@ -4769,7 +4833,7 @@ class Heatmap(object):
                 self.spot.frame(player, BigWorld.time(), enemies,
                                 self._left(frame_end, SPOT_FLOOR, SPOT_SLICE), light, count,
                                 compass)
-            if active:
+            if active or (spot and self.spot.lines_on):
                 return 0.0
             return COUNT_TICK if count or compass else OFF_PERIOD
         now = BigWorld.time()
@@ -4888,7 +4952,8 @@ class Heatmap(object):
                             light, count, compass)
         if cfg['debug']:
             self._profile(now, (frame_start, t_heat, t_maps, t_marks, time.clock()))
-        if target is not None or sec_active or xray_active or threat_active:
+        if target is not None or sec_active or xray_active or threat_active or (
+                spot and self.spot.lines_on):
             return 0.0
         return COUNT_TICK if count or compass else IDLE_PERIOD
 

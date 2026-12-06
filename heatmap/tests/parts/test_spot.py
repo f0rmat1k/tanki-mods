@@ -235,6 +235,45 @@ g.apply_settings({'fire_area': 1600})
 STATE.cam = look_at((0.0, 6.0, -12.0), (0.0, 1.5, 22.0))
 frames(30)
 check(arrow() is None, 'facing it again: no arrow')
+
+
+# ---- lines from the arrow to the enemies it points to ----
+def lines():
+    """(x, top, w, h) in pixels of the lines on the screen."""
+    out = []
+    for c in g.spot.line_comps:
+        if c.visible:
+            out.append(((c.position[0] + 1.0) / 2.0 * 1920, (1.0 - c.position[1]) / 2.0 * 1080,
+                        c.width, c.height))
+    return out
+
+
+check(not lines() and not g.spot.lines_on, 'no arrow: no lines')
+STATE.cam = look_at((0.0, 6.0, -12.0), (-200.0, 1.5, 22.0))     # the enemy off the screen, right
+frames(10)
+ls = lines()
+tip = g.spot.arrow_tip
+check(arrow() == 'right' and len(ls) == 1 and abs(ls[0][0] - tip[0]) < 2
+      and abs(ls[0][0] + ls[0][2] - 1920) < 4 and abs(ls[0][1] + ls[0][3] / 2.0 - tip[1]) < 2,
+      'the enemy off the screen: a line from the arrow to the edge of the screen (%r)' % (ls,))
+g.apply_settings({'fire_area': 0})
+STATE.cam = look_at((0.0, 6.0, -12.0), (-20.0, 1.5, 22.0))      # on the screen, a little right
+frames(30)
+at = hm.View().point((0.0, 1.5, 250.0))
+ex, ey = (at[0] + 1.0) / 2.0 * 1920, (1.0 - at[1]) / 2.0 * 1080
+ls = lines()
+print('     lines %r, the enemy at %.0f, %.0f' % (ls, ex, ey))
+check(arrow() == 'right' and -1.0 < at[0] < 1.0 and len(ls) == 2, 'on the screen: two lines')
+horiz, vert = ls
+check(abs(horiz[0] + horiz[2] - ex) < 4, 'the line to the side ends under the enemy')
+check(abs(vert[0] + vert[2] / 2.0 - ex) < 2 and abs(vert[1] - min(ey, g.spot.arrow_tip[1])) < 2
+      and abs(vert[3] - abs(g.spot.arrow_tip[1] - ey)) < 3,
+      'and a line from it up to the enemy')
+check(g._frame() == 0.0, 'while the lines are on the screen the mod looks every frame')
+g.apply_settings({'fire_area': 1600})
+STATE.cam = look_at((0.0, 6.0, -12.0), (0.0, 1.5, 22.0))
+frames(30)
+check(not lines() and not g.spot.lines_on, 'facing it: the lines are gone')
 eye_view = hm.View()
 check(hm.turn_side(eye_view, [(5.0, 1.0, -100.0), (-30.0, 1.0, 0.0)], 0.8) == 'left'
       and hm.turn_side(eye_view, [(5.0, 1.0, -100.0)], 0.8) == 'right'
