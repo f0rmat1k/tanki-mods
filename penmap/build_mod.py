@@ -18,7 +18,7 @@ import data_version
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PY27 = r'C:\Python27\python.exe'
-GAME = r'G:\Tanki'
+GAME = r'E:\Tanki'
 MOD_ID = 'penmap'
 DATA_ID = 'penmap_data'
 SOURCES = ['mod_penmap.py', 'penmap_core.py', 'penmap_panel.py', 'penmap_settings.py', 'penmap_sheet.py']
