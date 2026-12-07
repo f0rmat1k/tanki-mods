@@ -16,7 +16,7 @@ import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PY27 = r'C:\Python27\python.exe'
-GAME = r'G:\Tanki'
+GAME = r'E:\Tanki'
 MOD_ID = 'heatmap'
 SOURCES = ['mod_heatmap.py']
 
