@@ -126,16 +126,6 @@
       "url": "https://github.com/f0rmat1k/tanki-mods/releases/download/penmap_data-v2/penmap_data_2.mtmod",
       "version": "2"
     },
-    "positions": {
-      "description": "Лучшие позиции по урону для каждого танка и карты — мод собирает свою базу из ваших боёв, ничего не покупая",
-      "dirs": [],
-      "file": "positions_0.1.0.mtmod",
-      "name": "Лучшие позиции",
-      "sha256": "35a4db0845296d85cd878cd27d63f5fa86ca8114fc5ad7c8ee29bdedbc9350d5",
-      "size": 24108,
-      "url": "https://github.com/f0rmat1k/tanki-mods/releases/download/positions-v0.1.0/positions_0.1.0.mtmod",
-      "version": "0.1.0"
-    },
     "shell_cost": {
       "description": "В бою: сколько серебра ушло на выстрелы",
       "dirs": [
