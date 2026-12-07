@@ -198,6 +198,29 @@ def main():
         names = sorted(os.listdir(mods_dir))
         assert 'wotstat.positions_2.1.1.mtmod' not in names and 'wotstat.positions_2.1.3.mtmod' in names
 
+        # the storage of moved-aside versions: folders older than OLD_KEEP_DAYS go on a clean-up,
+        # the newest one stays whatever its age; a folder not named <time> is judged by its mtime
+        aside = os.path.join(game, 'mods', 'configs', 'tanki-mods', 'old_versions')
+        for stamp in ('2001-01-01_00-00-00', '2010-06-01_00-00-00'):
+            os.makedirs(os.path.join(aside, stamp))
+            open(os.path.join(aside, stamp, 'a.mtmod'), 'wb').write(b'x' * 2048)
+        os.makedirs(os.path.join(aside, 'junk'))
+        open(os.path.join(aside, 'junk', 'b.mtmod'), 'wb').write(b'y' * 1024)
+        del log[:]
+        L.prune_old(game, log.append)
+        kept = sorted(os.listdir(aside))
+        assert '2001-01-01_00-00-00' not in kept and '2010-06-01_00-00-00' not in kept, kept
+        assert 'junk' in kept, kept
+        # the button empties everything
+        count, freed = L.empty_aside(game, log.append)
+        assert count == 2 and freed == 1024, (count, freed)
+        assert os.listdir(aside) == []
+        # the newest is kept whatever its age: a single folder survives a prune
+        os.makedirs(os.path.join(aside, '1999-01-01_00-00-00'))
+        open(os.path.join(aside, '1999-01-01_00-00-00', 'c.mtmod'), 'wb').write(b'z')
+        L.prune_old(game, log.append)
+        assert os.listdir(aside) == ['1999-01-01_00-00-00']
+
         # ---- the game is updated: a new client version, a new and empty mods folder ----
         with open(os.path.join(game, 'paths.xml'), 'w') as f:
             f.write(PATHS_XML.replace('1.46.0.0', '1.47.0.0'))

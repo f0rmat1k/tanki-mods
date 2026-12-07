@@ -16,7 +16,9 @@ Third-party mods (XVM) are listed with "kind": "zip": their official archive is 
 game (its folder <zip_root>/ holds mods/ and res_mods/), the installed version is read from the
 <package>_<version>.mtmod file, and an unchecked third-party mod is only no longer updated, never
 deleted. Older versions of any mod (<id>_<version>.mtmod next to a newer one) are moved aside into
-mods/configs/tanki-mods/old_versions when that option is on.
+mods/configs/tanki-mods/old_versions when that option is on. The storage does not grow for ever:
+folders older than OLD_KEEP_DAYS are deleted on the next clean-up (the newest one is kept
+whatever its age), and a button under the checkbox empties the whole storage with a confirmation.
 """
 import hashlib
 import json
@@ -36,7 +38,7 @@ import zipfile
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-VERSION = '1.6.1'
+VERSION = '1.7.0'
 REPO = 'f0rmat1k/tanki-mods'
 MANIFEST_URL = 'https://raw.githubusercontent.com/%s/main/manifest.json' % REPO
 RELEASES_URL = 'https://github.com/%s/releases' % REPO
@@ -289,16 +291,93 @@ def old_versions(mods_dir, packages=None):
 
 
 def move_aside(game, mods_dir, rels, log):
-    """Move .mtmod files out of the game into mods/configs/tanki-mods/old_versions/<time>/."""
+    """Move .mtmod files out of the game into the old_versions storage, <time>/..."""
     if not rels:
         return
-    dest_root = os.path.join(game, 'mods', 'configs', 'tanki-mods', 'old_versions',
-                             time.strftime('%Y-%m-%d_%H-%M-%S'))
+    dest_root = os.path.join(old_versions_root(game), time.strftime('%Y-%m-%d_%H-%M-%S'))
     for rel in rels:
         dest = os.path.join(dest_root, rel)
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         os.replace(os.path.join(mods_dir, rel), dest)
         log(u'Старая версия убрана: %s' % rel.replace(os.sep, '/'))
+
+
+# ---- old versions storage ----
+
+OLD_KEEP_DAYS = 30   # storage folders older than this are deleted on the next clean-up
+
+
+def old_versions_root(game):
+    return os.path.join(game, 'mods', 'configs', 'tanki-mods', 'old_versions')
+
+
+def old_version_dirs(game):
+    """(name, path, epoch seconds) of the folders in the old_versions storage, oldest first.
+    A folder whose name is not <time> is judged by its modification time."""
+    root = old_versions_root(game)
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return []
+    out = []
+    for name in names:
+        path = os.path.join(root, name)
+        if not os.path.isdir(path):
+            continue
+        try:
+            when = time.mktime(time.strptime(name, '%Y-%m-%d_%H-%M-%S'))
+        except ValueError:
+            try:
+                when = os.path.getmtime(path)
+            except OSError:
+                when = 0.0
+        out.append((name, path, when))
+    out.sort(key=lambda item: item[2])
+    return out
+
+
+def version_dir_size(path):
+    """Bytes of everything under path."""
+    total = 0
+    for dirpath, _, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, f))
+            except OSError:
+                pass
+    return total
+
+
+def remove_version_dirs(dirs, log):
+    """Delete the storage folders (name, path, when) with their files, logging each one removed.
+    Returns (how many, bytes freed); a folder the game still holds stays."""
+    import shutil
+    removed = freed = 0
+    for name, path, _ in dirs:
+        size = version_dir_size(path)
+        try:
+            shutil.rmtree(path)
+        except OSError:
+            log(u'Не вычистилось (файлы заняты?): %s' % name)
+            continue
+        removed += 1
+        freed += size
+        log(u'Вычищено %s (%.1f МБ)' % (name, size / 1048576.0))
+    return removed, freed
+
+
+def prune_old(game, log):
+    """Delete the storage folders older than OLD_KEEP_DAYS, always keeping the newest: a version
+    moved a minute ago may still be wanted. The game should be closed: it locks the .mtmod files."""
+    dirs = old_version_dirs(game)
+    cut = time.time() - OLD_KEEP_DAYS * 86400.0
+    stale = [item for item in dirs[:-1] if item[2] < cut]
+    return remove_version_dirs(stale, log) if stale else (0, 0)
+
+
+def empty_aside(game, log):
+    """Everything in the storage, for the window's button: (how many, bytes freed)."""
+    return remove_version_dirs(old_version_dirs(game), log)
 
 
 def unpack_zip(game, client, path, root):
@@ -438,7 +517,8 @@ def copy_from_other_client(game, client, mod, target, log):
 
 def apply_changes(game, manifest, selected, log, progress, clean_old=False):
     """Install or update the selected mods, remove the unselected ones of ours (third-party ones are
-    only no longer updated), move older duplicate versions aside if clean_old. Returns the state."""
+    only no longer updated), move older duplicate versions aside and prune the storage if
+    clean_old. Returns the state."""
     mods_dir, client = client_dirs(game)
     os.makedirs(mods_dir, exist_ok=True)
     state_file = installed_path(game)
@@ -491,6 +571,7 @@ def apply_changes(game, manifest, selected, log, progress, clean_old=False):
         state[mod_id] = {'version': mod['version'], 'file': mod['file']}
     if clean_old:
         move_aside(game, mods_dir, old_versions(mods_dir), log)
+        prune_old(game, log)
     state['_client'] = client
     save_json(state_file, state)
     return state
@@ -875,6 +956,9 @@ class Launcher(tk.Tk):
                        font=FONT_SMALL, fg=MUTED, bg=PANEL, cursor='hand2')
         lbl.pack(side='left', padx=(px(8), 0))
         lbl.bind('<Button-1>', lambda e: self.clean_old.set(not self.clean_old.get()))
+        self.purge_btn = FlatButton(opt, u'Почистить старьё…', self.purge_aside, 'ghost',
+                                    font=FONT_SMALL, padx=10, pady=4)
+        self.purge_btn.pack(side='left', padx=(px(14), 0))
 
         btns = tk.Frame(row, bg=PANEL)
         btns.grid(row=0, column=1, sticky='e')
@@ -1349,6 +1433,31 @@ class Launcher(tk.Tk):
                     os.remove(tmp)
             self.events.put(('restart', exe))
         self._run(work, u'Скачиваю лаунчер %s…' % info['version'])
+
+    def purge_aside(self):
+        """Empty the old_versions storage with a confirmation (the game must be closed:
+        it locks the .mtmod files, and the folder may hold the big ones)."""
+        game = self.game.get()
+        if not is_game_dir(game):
+            messagebox.showwarning(u'Папка игры',
+                                   u'Укажите папку игры: где лежат paths.xml и Tanki.exe.')
+            return
+        if game_running():
+            messagebox.showwarning(u'Игра запущена',
+                                   u'Закройте игру: пока она запущена, её .mtmod-файлы заняты.')
+            return
+        dirs = old_version_dirs(game)
+        if not dirs:
+            messagebox.showinfo(u'Почистить старьё', u'Хранилище старых версий уже пустое.')
+            return
+        size = sum(version_dir_size(path) for _, path, _ in dirs)
+        if not messagebox.askyesno(u'Почистить старьё',
+                                   u'Удалить все %d папок старых вер (%.1f МБ)?\n\n%s' %
+                                   (len(dirs), size / 1048576.0, old_versions_root(game))):
+            return
+        removed, freed = empty_aside(game, self.say)
+        self.say(u'Почищено %s из %s папок, освобождено %.1f МБ' %
+                 (removed, len(dirs), freed / 1048576.0))
 
     def apply(self, launch=False):
         if self.busy or not self.manifest:
