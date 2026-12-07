@@ -17,7 +17,7 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PARTS = ('core', 'settings', 'panel', 'visible', 'xray', 'threat', 'spot')
+PARTS = ('core', 'settings', 'panel', 'visible', 'xray', 'threat', 'spot', 'front')
 
 
 def shown(line, verbose):

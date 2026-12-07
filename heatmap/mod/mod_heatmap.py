@@ -75,6 +75,10 @@ Spot light (`spot_light`, on by default, a toggle in the panel): a light over th
 if a shot now gets the player spotted by an enemy it can see, yellow if only by one with a good
 crew and equipment, green if by none: the game's rule with the concealment of the player's
 vehicle at a shot and the trees and bushes of the map on each sight line (SpotLight).
+Own front (`own_front`, on by default, a toggle in the panel): while the battle counts down, the
+map of the player's own tank seen from the front — rays from a gun standing FRONT_REACH meters
+ahead of it along its heading, judged by the player's loaded shell, as a flat picture beside the
+crosshair; it lasts `own_front_sec` seconds or until the player fires, whichever first (OwnFront).
 Known limit: the shot is a straight line from the gun (no ballistic drop).
 """
 import json
@@ -104,7 +108,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.10.0'
+__version__ = '1.12.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -151,6 +155,10 @@ DEFAULTS = {
                               # violet for an autoreloading gun; pale when it is a guess
     'marks_raise': 75,        # pixels (on a screen 1080 lines high) the "!" and the drum number
                               # stand over the top of the vehicle: above the game's marker
+    'own_front': True,        # during the countdown: the map of one's own tank seen from the
+                              # front, by the loaded shell, beside the crosshair (OwnFront)
+    'own_front_sec': 30.0,    # ... for this long from the start of the battle, and until the
+                              # player fires, whichever first
     'aim_compass': True,      # under the count: a compass with a red line to every enemy
                               # whose gun points at you now (the top: where the camera looks)
     'fire_count': True,       # over it (or its place): how many enemies your gun has a clear
@@ -1154,7 +1162,7 @@ LEGEND = (('pen', u'пробитие'), ('marginal', u'на грани'), ('no_p
 # what "defaults" in the panel puts back
 PANEL_DEFAULTS = ('enabled', 'quality') + TUNING_KEYS + ('alpha', 'hide_covered',
                   'best_point', 'show_allies', 'show_all_visible', 'xray', 'threat_marks',
-                  'clip_marks', 'aim_compass', 'fire_count')
+                  'clip_marks', 'aim_compass', 'fire_count', 'own_front')
 TRANSPARENCY_STEP = 5     # percent
 
 
@@ -1274,7 +1282,7 @@ def render_panel(cfg, res, font, measured=None):
     W, PAD, ROW = PANEL_W, P_PAD, P_ROW
     th = font.height if font is not None else 14
     width = font.width if font is not None else (lambda text: 0)
-    h = P_HEADER + 8 + ROW * 13 + P_HINT_ROW + P_FOOTER
+    h = P_HEADER + 8 + ROW * 14 + P_HINT_ROW + P_FOOTER
     c = Canvas(W, h, P_BG)
     hits = []
 
@@ -1386,6 +1394,8 @@ def render_panel(cfg, res, font, measured=None):
     toggle(y, 'aim_compass', u'Компас: кто в меня целится')
     y += ROW
     toggle(y, 'fire_count', u'Счётчик врагов на линии огня')
+    y += ROW
+    toggle(y, 'own_front', u'В отсчёте: карта пробития своего танка')
     y += ROW
 
     y += 8
@@ -2918,6 +2928,335 @@ class ThreatMarks(object):
                     lfp_cells, rays))
 
 
+# ---- own tank's front during the countdown ----
+
+FRONT_CELL = 0.04        # meters: a cell of the tank as a gun in front of it sees it (the grid
+                         # ends up about the tank's size over this, like the threat marks').
+                         # Fine on purpose: the picture is a schematic of its own, at the most
+                         # detail there is room for, whatever the quality slider gives the map
+FRONT_MAX_GRID = 96      # most cells across or down; a very near eye gets bigger cells
+FRONT_REACH = 14.0       # meters in front of the tank the judging gun stands at
+FRONT_PERIOD = 0.5       # seconds between two looks at the tank while it moves
+FRONT_STILL = 0.15       # meters the gun or a corner may move before a look is cast again
+FRONT_SLICE_SHARE = 0.3  # share of the frame's time slice the cast gets ...
+FRONT_MAX_SLICE = 0.0015  # ... but no more than this, seconds
+FRONT_FLOOR = 0.00015    # of the frame's time (Heatmap._left), and at least this
+FRONT_PX = 400           # pixels the picture is wide on a screen 1080 lines high
+FRONT_ALPHA = 1.0        # the opacity of its colours: solid, not through the transparency
+                         # setting, which is the map's own thing
+FRONT_X = 0.10           # clip units: its left edge, right of the crosshair
+FRONT_TOP = 0.30         # clip units: its top edge, above the crosshair's level
+
+
+class OwnFront(object):
+    """The player's own tank mapped from the front during the countdown: a flat picture beside
+    the crosshair, the live penetration map of its own armor by the player's loaded shell.
+
+    The rays go the other way, like the threat marks (ThreatMarks): from an _Eye standing
+    FRONT_REACH meters in front of the tank along its heading, through a grid of FRONT_CELL
+    cells over the vehicle as that eye sees it (Footprint leaves out the cells beside it). A
+    cell that meets the armor is a shot from the eye to that point, judged by the game's rules
+    (shot_code) at the distance to the tank's middle, like the main map: its margin, its
+    colours. The picture is cast at its own detail (FRONT_CELL, FRONT_MAX_GRID) and drawn at
+    its own opacity (FRONT_ALPHA), not through the quality slider or the transparency setting,
+    which are the main map's. A cast runs a slice per frame and is kept while the tank stands;
+    it is cast again when the tank turns or drives, at most every FRONT_PERIOD (FRONT_STILL to
+    spare). It belongs to the start of a battle (Heatmap.on_avatar_ready) and lasts
+    `own_front_sec` seconds or until the player fires (Heatmap.on_shooting), whichever first.
+    A modern HE is judged by the legacy rule: the game's own modern-HE result is not applied
+    here."""
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.cast_at = 0.0      # BigWorld.time() of the start of the battle
+        self.stopped = False    # the player fired: the countdown is over
+        self.job = None         # generator of the cast in progress
+        self.deadline = 0.0     # time.clock() at which the cast yields the frame
+        self.codes = None       # (codes, gw, gh) of the finished cast
+        self.key = None         # (gun point, corners of the parts) the cast was made for
+        self.sig = None         # (gw, gh, codes, palette id) of the picture on screen
+        self.next_pass = 0.0
+        self.comp = None
+        self.files = []         # pictures written and not yet removed, oldest first
+        self.counter = 0
+        self._palette = None    # its colours at its own opacity, rebuilt on a change
+        self._colors = None
+
+    def palette(self):
+        """The colours of the picture: the settings' colours at FRONT_ALPHA, the map's own
+        opacity, whatever the transparency setting gives the main map."""
+        owner = self.owner
+        colors = owner.cfg['colors']
+        if self._palette is None or self._colors != colors:
+            self._palette = owner._make_palette(opacity=FRONT_ALPHA)
+            self._colors = dict(colors)
+        return self._palette
+
+    def stop(self):
+        """The player fired: the countdown is over, the map goes."""
+        self.stopped = True
+
+    def active(self, player, now):
+        cfg = self.owner.cfg
+        return (self.owner.cache_ready and bool(cfg.get('own_front')) and bool(cfg['enabled'])
+                and not self.stopped and getattr(player, 'isVehicleAlive', False)
+                and now - self.cast_at < float(cfg.get('own_front_sec', 30.0)))
+
+    def frame(self, player, now, budget):
+        """One frame of the cast, within `budget` seconds; hides the picture when the window is
+        over. Returns True while a cast is running."""
+        if not self.active(player, now):
+            self._reset()
+            return False
+        me = BigWorld.entities.get(getattr(player, 'playerVehicleID', None))
+        if me is None or me.__class__.__name__ != 'Vehicle':
+            return False
+        try:
+            if not getattr(me, 'isStarted', True) or not me.isAlive():
+                self._reset()
+                return False
+            corners = target_corners(me)
+        except Exception:
+            return False
+        key = (_gun_point(me), corners)
+        if (self.job is None and now >= self.next_pass
+                and (self.codes is None or _threat_moved(self.key, key))):
+            self.job = self._cast(me, corners, key)
+            self.next_pass = now + FRONT_PERIOD
+        if self.job is not None:
+            self.deadline = time.clock() + budget
+            try:
+                next(self.job)
+            except StopIteration:
+                self.job = None
+            except Exception:
+                self.job = None
+                log('own front cast failed', traceback.format_exc())
+            return True
+        return False
+
+    def _cast(self, me, corners, key):
+        """Cast the grid from the eye in front of the tank, a slice per frame (yields when
+        self.deadline passes), then put the picture beside the crosshair."""
+        owner = self.owner
+        player = BigWorld.player()
+        try:
+            shot = player.getVehicleDescriptor().shot
+        except Exception:
+            return
+        shell = shot.shell
+        if shell is None or shell.kind in NO_MAP_KINDS:
+            return
+        rules = Rules(shell, owner.use_game_rules)
+        try:
+            collide = me.appearance.collisions.collideAllWorld
+            get_mat = me.getMatinfo
+        except Exception:
+            return
+        n = float(len(corners))
+        cx = sum(c[0] for c in corners) / n
+        cy = sum(c[1] for c in corners) / n
+        cz = sum(c[2] for c in corners) / n
+        gun = _gun_point(me)
+        heading = Math.Matrix(me.matrix).applyToAxis(2)   # the tank's front: its +z axis
+        hl = math.sqrt(heading.x ** 2 + heading.y ** 2 + heading.z ** 2)
+        if hl < 1e-6:
+            return
+        # the gun stands FRONT_REACH meters in front of the tank, looking back at it
+        ex, ey, ez = (gun[0] + heading.x / hl * FRONT_REACH,
+                      gun[1] + heading.y / hl * FRONT_REACH,
+                      gun[2] + heading.z / hl * FRONT_REACH)
+        dist = math.sqrt((cx - ex) ** 2 + (cy - ey) ** 2 + (cz - ez) ** 2)
+        fx, fy, fz = [(cx - ex) / dist, (cy - ey) / dist, (cz - ez) / dist]
+        rx, rz = fz, -fx                                # up x forward, as in a threat look
+        rl = math.sqrt(rx * rx + rz * rz)
+        if rl < 1e-3:
+            rx, rz, rl = 1.0, 0.0, 1.0                  # the eye above or below
+        rx, ry, rz = rx / rl, 0.0, rz / rl
+        ux, uy, uz = fy * rz - fz * ry, fz * rx - fx * rz, fx * ry - fy * rx
+        eye = _Eye((ex, ey, ez), (rx, ry, rz), (ux, uy, uz), (fx, fy, fz))
+        # the tank's outline as the eye sees it, cut into cells of FRONT_CELL meters
+        x0 = y0 = 1e9
+        x1 = y1 = -1e9
+        for c in corners:
+            vx, vy, vz = c[0] - ex, c[1] - ey, c[2] - ez
+            depth = vx * fx + vy * fy + vz * fz
+            if depth <= 0.3:
+                return                                  # the eye is at the tank itself
+            x = (vx * rx + vy * ry + vz * rz) / depth
+            y = (vx * ux + vy * uy + vz * uz) / depth
+            x0, x1, y0, y1 = min(x0, x), max(x1, x), min(y0, y), max(y1, y)
+        cell = max(FRONT_CELL / dist, (x1 - x0) / FRONT_MAX_GRID, (y1 - y0) / FRONT_MAX_GRID)
+        gw = max(1, int(math.ceil((x1 - x0) / cell)))
+        gh = max(1, int(math.ceil((y1 - y0) / cell)))
+        left = (x0 + x1) * 0.5 - gw * cell * 0.5
+        top = (y0 + y1) * 0.5 + gh * cell * 0.5
+        foot = Footprint(eye, corners, (gw, gh, left, top, cell, cell))
+        radius = foot.radius
+        t0 = max(0.5, dist - radius - 0.5)
+        t1 = dist + radius + 0.5
+        full_pp = pen_at(shot, dist)
+        margin = max(0.0, float(owner.cfg['margin'])) * 100.0
+        lo, hi = 100.0 - margin, 100.0 + margin
+        mats = {}
+        plate_cache = {}
+        codes = bytearray(gw * gh)
+        V3, sqrt, clock = Math.Vector3, math.sqrt, time.clock
+        # the rays are laid out for the tank as it stood when the cast began; if it drives on
+        # meanwhile, the rest of them move along with it (as in a threat look)
+        base = Math.Matrix(me.matrix)
+        base_pose = _pose(base)
+        base_inv = Math.Matrix(base)
+        base_inv.invert()
+        drift = None
+        rays = 0
+        for j in xrange(gh):
+            ny = top - (j + 0.5) * cell
+            ax, ay, az = fx + ux * ny, fy + uy * ny, fz + uz * ny
+            inside = foot.row(j)
+            for i in xrange(gw):
+                if not inside[i]:
+                    continue
+                nx = left + (i + 0.5) * cell
+                dx, dy, dz = ax + rx * nx, ay + ry * nx, az + rz * nx
+                k = 1.0 / sqrt(dx * dx + dy * dy + dz * dz)
+                dx, dy, dz = dx * k, dy * k, dz * k
+                a = V3(ex + dx * t0, ey + dy * t0, ez + dz * t0)
+                b = V3(ex + dx * t1, ey + dy * t1, ez + dz * t1)
+                if drift is not None:
+                    a, b = drift.applyPoint(a), drift.applyPoint(b)
+                hits = collide(a, b)
+                rays += 1
+                if hits:
+                    plate = tuple((h[3], h[2], int(h[1] * 40)) for h in hits)
+                    code = plate_cache.get(plate)
+                    if code is None:
+                        code = plate_cache[plate] = shot_code(
+                            hits, mats, get_mat, full_pp, rules, lo, hi)
+                    codes[j * gw + i] = code
+                if not rays & 7 and clock() > self.deadline:
+                    yield
+                    # the tank may have died or changed its model meanwhile
+                    try:
+                        me = BigWorld.entities.get(
+                            getattr(BigWorld.player(), 'playerVehicleID', None))
+                        app = me.appearance
+                        if app is None or app.collisions is None:
+                            return
+                        collide = app.collisions.collideAllWorld
+                    except Exception:
+                        return
+                    now = Math.Matrix(me.matrix)
+                    if max(abs(p - q) for p, q in zip(_pose(now), base_pose)) > 1e-3:
+                        drift = Math.Matrix(base_inv)
+                        drift.postMultiply(now)
+                    else:
+                        drift = None
+        self.key = key
+        self.codes = (codes, gw, gh)
+        if owner.cfg['debug']:
+            log('own front: %dx%d cells, %d rays, %.0f mm at %.0f m' % (gw, gh, rays, full_pp, dist))
+        self._publish()
+
+    def _publish(self):
+        """Put the finished grid beside the crosshair, encoding it when it differs from the
+        picture on screen."""
+        owner = self.owner
+        codes, gw, gh = self.codes
+        if not any(codes):
+            self.sig = None
+            self._hide()
+            return
+        sig = (gw, gh, bytes(codes), id(self.palette()))
+        if sig == self.sig and self.comp is not None:
+            self._place(gw, gh)
+            return
+        png = _png_from_codes(codes, gw, gh, self.palette())
+        self.counter += 1
+        name = 'hm_front_%d_%d.png' % (os.getpid(), self.counter)
+        with open(os.path.join(owner.cache_dir, name), 'wb') as f:
+            f.write(png)
+        tex = '%s/%s' % (owner.cache_vfs, name)
+        try:
+            ResMgr.purge(tex)
+        except Exception:
+            pass
+        self.files.append(name)
+        # the texture before the current one may still be loading: remove the ones before it
+        while len(self.files) > 2:
+            try:
+                os.remove(os.path.join(owner.cache_dir, self.files.pop(0)))
+            except OSError:
+                pass
+        S = GUI.Simple
+        if self.comp is None:
+            c = self.comp = S(tex)
+            c.materialFX = S.eMaterialFX.BLEND
+            c.widthMode = c.heightMode = S.eSizeMode.PIXEL
+            c.horizontalPositionMode = c.verticalPositionMode = S.ePositionMode.CLIP
+            c.horizontalAnchor = S.eHAnchor.LEFT
+            c.verticalAnchor = S.eVAnchor.TOP
+            try:
+                # a pixel of the picture is a cell: draw it as a square
+                c.filterType = S.eFilterType.POINT
+            except Exception:
+                log('no point texture filter: the front cells are blended')
+            GUI.addRoot(c)
+            try:
+                GUI.reSort()
+            except Exception:
+                pass
+        else:
+            self.comp.textureName = tex
+        self.sig = sig
+        self._place(gw, gh)
+
+    def _place(self, gw, gh):
+        c = self.comp
+        if c is None:
+            return
+        sh = GUI.screenResolution()[1]
+        w = max(60, int(FRONT_PX * sh / 1080.0))
+        h = max(40, int(round(w * float(gh) / gw)))
+        c.width, c.height = w, h
+        # beside the crosshair: its left edge right of the centre, its top above the centre
+        c.position = (FRONT_X, FRONT_TOP, 1.0)
+        c.visible = True
+
+    def _hide(self):
+        if self.comp is not None:
+            self.comp.visible = False
+
+    def _reset(self):
+        """Nothing on screen, nothing of a cast running, the pictures of the files go."""
+        self.job = None
+        self.codes = self.key = self.sig = None
+        self.next_pass = 0.0
+        self._hide()
+        while self.files:
+            try:
+                os.remove(os.path.join(self.owner.cache_dir, self.files.pop(0)))
+            except OSError:
+                pass
+
+    def invalidate(self):
+        """Settings changed (the colours, the margin): the picture is of the old ones."""
+        self._reset()
+        self._palette = self._colors = None
+
+    def destroy(self):
+        """The end of a battle: the picture goes, the next one starts clean."""
+        self._reset()
+        self.stopped = False
+        self.cast_at = 0.0
+        if self.comp is not None:
+            try:
+                GUI.delRoot(self.comp)
+            except Exception:
+                pass
+            self.comp = None
+
+
 # ---- the spot light: would a shot now get the player spotted? ----
 
 VIS_MIN, VIS_MAX = 50.0, 445.0   # constants.VISIBILITY: always seen nearer, never seen farther
@@ -3834,6 +4173,8 @@ class Heatmap(object):
         self._rough = {}            # entity id -> (time, lo, hi): its box in its own frame
         self.prof = None            # debug: [since, frames, seconds per part, most a frame]
         self.threats = ThreatMarks(self)
+        self.front = OwnFront(self)
+        self.battle_start = 0.0
         self.drums = {}             # enemy id -> Drum (None: no clip) for the battle
         self.spot = SpotLight(self)
         log('v%s loaded; cache=%s' % (__version__, self.cache_dir))
@@ -3888,9 +4229,11 @@ class Heatmap(object):
 
     # ---- picture ----
 
-    def _make_palette(self):
-        """RGBA of every cell code; codes COVERED+ are the dimmed ones, GRAD_BASE+ the gradient."""
-        alpha = max(0.0, min(1.0, float(self.cfg['alpha']))) * 255
+    def _make_palette(self, opacity=None):
+        """RGBA of every cell code; codes COVERED+ are the dimmed ones, GRAD_BASE+ the gradient.
+        opacity: the share of see-through the colours get, None: the setting's one."""
+        share = self.cfg['alpha'] if opacity is None else opacity
+        alpha = max(0.0, min(1.0, float(share))) * 255
         try:
             dim = max(0.0, min(1.0, float(self.cfg['covered_alpha'])))
         except (TypeError, ValueError):
@@ -4808,6 +5151,9 @@ class Heatmap(object):
         # and the light get what it left, and a little at least (_left)
         frame_start = time.clock()
         frame_end = frame_start + self._slice()
+        # the own-tank map of the countdown first, as before the marks and the light get what
+        # it leaves (_left); it is inactive outside the countdown and costs nothing there
+        front_active = self.front.frame(player, BigWorld.time(), self._front_slice())
         threats, clips = self._marks_on(player)
         if not (threats or clips):
             self.threats.clear()
@@ -4833,7 +5179,7 @@ class Heatmap(object):
                 self.spot.frame(player, BigWorld.time(), enemies,
                                 self._left(frame_end, SPOT_FLOOR, SPOT_SLICE), light, count,
                                 compass)
-            if active or (spot and self.spot.lines_on):
+            if active or front_active or (spot and self.spot.lines_on):
                 return 0.0
             return COUNT_TICK if count or compass else OFF_PERIOD
         now = BigWorld.time()
@@ -4952,7 +5298,7 @@ class Heatmap(object):
                             light, count, compass)
         if cfg['debug']:
             self._profile(now, (frame_start, t_heat, t_maps, t_marks, time.clock()))
-        if target is not None or sec_active or xray_active or threat_active or (
+        if target is not None or front_active or sec_active or xray_active or threat_active or (
                 spot and self.spot.lines_on):
             return 0.0
         return COUNT_TICK if count or compass else IDLE_PERIOD
@@ -5029,6 +5375,10 @@ class Heatmap(object):
     def _threat_slice(self):
         """Seconds of a frame the threat marks may look for."""
         return min(self._slice() * THREAT_SLICE_SHARE, THREAT_MAX_SLICE)
+
+    def _front_slice(self):
+        """Seconds of a frame the own-tank map may cast for."""
+        return min(self._slice() * FRONT_SLICE_SHARE, FRONT_MAX_SLICE)
 
     def _on_screen(self, player):
         """{id: (entity, corners, box, view)} of the targets on the screen this frame, the
@@ -5182,6 +5532,11 @@ class Heatmap(object):
         self._drop_secondaries()
         self._drop_xrays()
         self.threats.clear()
+        # the own-tank map has its own detail and its own opacity: it depends on the colours and
+        # the margin only, a change of anything else (the transparency, the quality slider)
+        # leaves its picture and its rays alone
+        if set(changes) & set(('own_front', 'colors', 'margin')):
+            self.front.invalidate()
         self.spot.clear()
         if not cfg['enabled']:
             self._drop()
@@ -5217,6 +5572,7 @@ class Heatmap(object):
             return
         player = BigWorld.player()
         if vehicle.id == getattr(player, 'playerVehicleID', None):
+            self.front.stop()    # the player fired: its countdown map is over
             return
         if vehicle.publicInfo['team'] == player.team:
             return
@@ -5236,6 +5592,8 @@ class Heatmap(object):
         log(self._resolution_text())
         self.palette = self._make_palette()
         self.in_battle = True
+        self.battle_start = BigWorld.time()
+        self.front.cast_at = self.battle_start
         self.use_game_rules = True
         if not self.cache_ready:
             log('the picture folder was created in this session: the heatmap works after a restart')
@@ -5279,6 +5637,8 @@ class Heatmap(object):
         self._drop_secondaries()
         self._drop_xrays()
         self.threats.drop_textures()
+        self.front.destroy()
+        self.battle_start = 0.0
         self._rough.clear()
         self.prof = None
         self.drums = {}

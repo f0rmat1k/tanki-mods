@@ -38,6 +38,9 @@ nogun = Vehicle(62, 2, (-10.0, 0.0, 30.0), 0.0)
 ENTITIES[nogun.id] = nogun
 me = Vehicle(1, 1, (0.0, 0.0, 0.0), 0.0)      # the player's own vehicle, its front to +z
 ENTITIES[me.id] = me
+# the own-tank map casts through the player's collisions too, and its grid is now much finer:
+# out of the way of the threat counts below (the front part tests it on its own)
+g.apply_settings({'own_front': False})
 shooter = Vehicle(60, 2, (0.0, 0.0, 40.0), math.radians(180.0))
 shooter.typeDescriptor.gun = gun_of((175.0, False, 'ARMOR_PIERCING'),
                                     (230.0, True, 'ARMOR_PIERCING_CR'),
@@ -339,6 +342,7 @@ ENTITIES[enemy.id] = enemy
 STATE.target = enemy
 frames(10)
 g.cfg['debug'] = False
+g.apply_settings({'own_front': True})   # back on for the parts that follow
 
 # settings files of earlier versions: the quality preset becomes a place on the new scale, and
 # the numbers the old panel wrote do not outvote the slider
