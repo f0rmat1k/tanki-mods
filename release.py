@@ -5,11 +5,13 @@ Usage: python release.py <mod> [--notes "what is new"]
        python release.py xvm --url <the archive link from modxvm.com's download page>
        python release.py <library id> --url <the .mtmod link from its release page>
                                          (izeberg.modssettingsapi, net.openwg.gameface)
-The mod must be built first (see its README). Needs the gh CLI logged in.
-The release is tagged <mod>-v<version>; manifest.json is committed and pushed, and the launcher
-reads it from the main branch.
+The mod must be built first (see its README). Uses the gh CLI and, on Windows, an optional
+user-encrypted release profile in .git/tanki-release.dpapi.
+The release is tagged <mod>-v<version>; the mod's folder and manifest.json are committed and
+pushed, and the launcher reads the manifest from the main branch.
 """
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -19,6 +21,9 @@ import subprocess
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = 'f0rmat1k/tanki-mods'
 MANIFEST = os.path.join(HERE, 'manifest.json')
+PROFILE = os.path.join(HERE, '.git', 'tanki-release.dpapi')
+GITHUB_URL = 'https://github.com/%s.git' % REPO
+GH_WINDOWS = r'C:\Program Files\GitHub CLI\gh.exe'
 
 # id -> where the version and the built file are, and what the launcher shows
 MODS = {
@@ -170,13 +175,76 @@ def load_manifest():
     return {'schema': 1, 'mods': {}}
 
 
+def local_profile():
+    return os.name == 'nt' and os.path.isfile(PROFILE)
+
+
+def release_token():
+    """Decrypt only for the current Windows user. No tokens on command lines or in Git config."""
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
+    class Blob(ct.Structure):
+        _fields_ = [('size', wt.DWORD), ('data', ct.c_void_p)]
+
+    with open(PROFILE, 'rb') as f:
+        encrypted = f.read()
+    buf = ct.create_string_buffer(encrypted)
+    src, dst = Blob(len(encrypted), ct.addressof(buf)), Blob()
+    unprotect = ct.WinDLL('crypt32', use_last_error=True).CryptUnprotectData
+    # CRYPTPROTECT_UI_FORBIDDEN: fail instead of prompting in an unattended release.
+    if not unprotect(ct.byref(src), None, None, None, None, 1, ct.byref(dst)):
+        raise ct.WinError(ct.get_last_error())
+    try:
+        return ct.string_at(dst.data, dst.size).decode('ascii')
+    finally:
+        ct.memset(dst.data, 0, dst.size)
+        ct.windll.kernel32.LocalFree(ct.c_void_p(dst.data))
+
+
+def gh_env():
+    if local_profile():
+        return dict(os.environ, GH_TOKEN=release_token(), GH_HOST='github.com',
+                    GH_PROMPT_DISABLED='1')
+    return None
+
+
+def gh_exe():
+    return GH_WINDOWS if local_profile() else 'gh'
+
+
+def git(*args, **kwargs):
+    """Use native Git for Windows when the default git is MSYS2."""
+    exe = r'C:\Program Files\Git\cmd\git.exe'
+    if not local_profile() or not os.path.isfile(exe):
+        exe = 'git'
+    return subprocess.run([exe] + list(args), cwd=HERE, check=True, **kwargs)
+
+
+def push_manifest(dry_run=False):
+    flags = ['--dry-run'] if dry_run else []
+    if not local_profile():
+        return git('push', '-q', *flags)
+    # Scope the header to this remote and pass it only to the push process.
+    remote = git('remote', 'get-url', '--push', '--all', 'origin',
+                 stdout=subprocess.PIPE, text=True).stdout.splitlines()
+    if remote != [GITHUB_URL]:
+        raise SystemExit('Unexpected origin push URL. Check the release repository.')
+    basic = base64.b64encode(('x-access-token:' + release_token()).encode('ascii')).decode('ascii')
+    env = dict(os.environ, TANKI_AUTH='Authorization: Basic ' + basic, GIT_TERMINAL_PROMPT='0')
+    return git('--config-env=http.%s.extraHeader=TANKI_AUTH' % GITHUB_URL,
+               '-c', 'http.followRedirects=false', 'push', '-q', *flags,
+               'origin', 'refs/heads/main:refs/heads/main', env=env)
+
+
 def gh(*args):
-    subprocess.check_call(['gh'] + list(args), cwd=HERE)
+    subprocess.check_call([gh_exe()] + list(args), cwd=HERE, env=gh_env())
 
 
 def publish(tag, title, path, notes):
-    exists = subprocess.call(['gh', 'release', 'view', tag, '--repo', REPO],
-                             cwd=HERE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+    exists = subprocess.call([gh_exe(), 'release', 'view', tag, '--repo', REPO],
+                             cwd=HERE, env=gh_env(), stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL) == 0
     if exists:
         gh('release', 'upload', tag, path, '--clobber', '--repo', REPO)
     else:
@@ -184,14 +252,25 @@ def publish(tag, title, path, notes):
     return 'https://github.com/%s/releases/download/%s/%s' % (REPO, tag, os.path.basename(path))
 
 
+def commit_code(folder, message):
+    """Commit the mod's folder as it is released (new files too, what .gitignore lets in): the
+    released code is in git together with its manifest entry. Nothing to commit: nothing done."""
+    git('add', '-A', '--', folder)
+    staged = git('diff', '--cached', '--name-only', '--', folder,
+                 stdout=subprocess.PIPE, text=True).stdout.split()
+    if staged:
+        git('commit', '-q', '-m', message + '\n\nCo-Authored-By: Claude Opus 5.5 '
+            '<noreply@anthropic.com>', '--', folder)
+        print('committed %d files of %s' % (len(staged), folder))
+
+
 def save_manifest(manifest, message):
     with open(MANIFEST, 'w', encoding='utf-8', newline='\n') as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2, sort_keys=True)
         f.write('\n')
-    subprocess.check_call(['git', 'add', 'manifest.json'], cwd=HERE)
-    subprocess.check_call(['git', 'commit', '-q', '-m', '%s\n\nCo-Authored-By: Claude Opus 5.5 '
-                           '<noreply@anthropic.com>' % message], cwd=HERE)
-    subprocess.check_call(['git', 'push', '-q'], cwd=HERE)
+    git('add', 'manifest.json')
+    git('commit', '-q', '-m', message, '--only', '--', 'manifest.json')
+    push_manifest()
 
 
 def list_external(mod_id, url):
@@ -260,6 +339,11 @@ def main():
     ap.add_argument('--notes', default='')
     ap.add_argument('--url', help='third-party mods: the official archive link')
     a = ap.parse_args()
+    if local_profile():
+        branch = git('branch', '--show-current', stdout=subprocess.PIPE, text=True).stdout.strip()
+        if branch != 'main':
+            raise SystemExit('Release from the main branch only.')
+        push_manifest(dry_run=True)
     if a.mod in EXTERNAL or a.mod in LIBS:
         if not a.url:
             raise SystemExit('--url is needed for %s' % a.mod)
@@ -271,6 +355,9 @@ def main():
         raise SystemExit('not built: %s' % path)
     tag = '%s-v%s' % (a.mod, version)
     url = publish(tag, '%s %s' % (a.mod, version), path, a.notes or tag)
+    # the code of the version goes into git with it (pushed with the manifest below)
+    commit_code(spec['version_file'].split('/')[0],
+                '%s %s%s' % (a.mod, version, (': ' + a.notes) if a.notes else ''))
     entry = {'version': version, 'url': url, 'file': os.path.basename(path),
              'size': os.path.getsize(path), 'sha256': sha256(path)}
     manifest = load_manifest()

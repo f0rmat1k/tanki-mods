@@ -28,3 +28,10 @@ penmap/make_dist.py
 # launcher build
 launcher/build/
 launcher/*.spec
+
+# native builds (heatmap/native/build_native.py writes into build/)
+heatmap/native/*.o
+heatmap/native/*.pyd
+heatmap/native/*.dll
+heatmap/native/*.a
+heatmap/native/python27.def
