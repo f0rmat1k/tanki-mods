@@ -107,7 +107,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.15.0'
+__version__ = '1.16.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -4194,6 +4194,8 @@ class Heatmap(object):
                                   # then, the mark's place in clip coords then or None)
         self.pic_sig = None       # (w, h, rows) of the picture in the texture
         self.cur_box = None
+        self.probes = CoverProbes()   # the open armor of the map on the screen, for cover
+        self.cover_drops = 0      # maps dropped because their target went behind cover
         self.palette = self._make_palette()
         self.use_game_rules = True
         self.errors = 0
@@ -4448,6 +4450,18 @@ class Heatmap(object):
             self.comp.visible = False
         self._hide_mark()
 
+    def _covered(self, target, view):
+        """Whether the armor the map shows open has gone behind cover (CoverProbes)."""
+        if not self.cfg['hide_covered'] or self.cover_failed:
+            return False
+        try:
+            return self.probes.covered(target, view.pos)
+        except Exception:
+            self.probes.clear()
+            self.cover_failed = True
+            log('cover check failed, the map shows through cover', traceback.format_exc())
+            return False
+
     def _drop(self):
         """No target: nothing on screen, no pass running."""
         self.target = None
@@ -4455,6 +4469,7 @@ class Heatmap(object):
         self.pic = None
         self.last_key = None
         self.grid = self.mark_uv = None
+        self.probes.clear()
         self._hide()
 
     def _drop_secondaries(self):
@@ -4950,6 +4965,7 @@ class Heatmap(object):
         codes = bytearray(gw * gh)
         done_mask = bytearray(gw * gh)      # 1 = computed or filled by adaptive skip
         plate_cache = {}                     # (hit signature) -> shot code
+        open_points = []                     # the open cells' points, the target's coordinates
         V3, sqrt, clock = Math.Vector3, math.sqrt, time.clock
         row_of = foot.row
         # the rays are laid out for the target as it stood when the pass began; if it drives on
@@ -5139,6 +5155,9 @@ class Heatmap(object):
                     if hidden:
                         code |= covered_code
                 codes[idx] = code
+                if cover and not hidden and _GRAD_CAT[code] in (PEN, MARGINAL):
+                    open_points.append(base_inv.applyPoint(
+                        V3(sx + dx * d0, sy + dy * d0, sz + dz * d0)))
             done_mask[idx] = 1
             n_cells += 1
             if not n_cells & 7 and clock() > self.deadline:
@@ -5192,6 +5211,7 @@ class Heatmap(object):
                     slice_start = clock()
                     frames += 1
             png = out[0]
+        self.probes.set(target.id, open_points)
         self._publish(target, codes, gw, gh, (left, top, gw * cw, gh * ch), box, mark, png)
         took = max(BigWorld.time() - self.pass_start, 1e-3)
         self.last_key = done + (took,)
@@ -5316,6 +5336,15 @@ class Heatmap(object):
             else:
                 self._primary_seen = (target.id, corners, box, view)
                 self.cur_box = box
+                if self.pic is not None and self.pic[0] == target.id and self._covered(target, view):
+                    # the open armor of the map went behind cover: no old picture of it
+                    self.pic = self.job = self.last_key = None
+                    self.probes.clear()
+                    self.next_pass = now
+                    self.cover_drops += 1
+                    if cfg['debug']:
+                        log('cover check: the map of %s dropped, it went behind cover'
+                            % target.typeDescriptor.type.name)
                 if self.pic is not None and self.pic[0] == target.id:
                     self._place(box)
                 else:
@@ -5816,6 +5845,57 @@ def _hook_keys():
 
 NATIVE_PACKAGED = 'mods/heatmap/heatmap_native.pyd'   # in the mod's package
 NATIVE_PROBE_CALLS = 200      # engine calls the probe times, from C and from Python
+
+
+COVER_PROBES = 8          # points of the open armor on the map the cover check follows ...
+COVER_PROBES_FRAME = 4    # ... this many of them looked at a frame (some 6 us each) ...
+COVER_HIDE = 0.75         # ... and the map dropped once this share of them is behind cover
+
+
+class CoverProbes(object):
+    """A few points of the armor the map on the screen shows open, in the target's own
+    coordinates, checked a few a frame from the camera against the static scene (as a pass
+    tests cover). Once most of them have gone behind a hill or a house, the map is dropped at
+    once and a new pass begun, instead of the old picture staying until that pass ends."""
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.target_id, self.points, self.blocked, self.next = None, [], [], 0
+
+    def set(self, target_id, points):
+        """points: the open cells' points of a pass, in the target's coordinates; some of them,
+        spread over the list (it runs from the middle of the grid outward)."""
+        n = len(points)
+        if n > COVER_PROBES:
+            points = [points[k * n // COVER_PROBES] for k in xrange(COVER_PROBES)]
+        self.target_id, self.points = target_id, points
+        self.blocked, self.next = [False] * len(points), 0
+
+    def covered(self, target, cam):
+        """Look at the next few points; whether most of them are behind cover now."""
+        n = len(self.points)
+        if not n or target.id != self.target_id:
+            return False
+        m = Math.Matrix(target.matrix)
+        cx, cy, cz = cam
+        space, scene, V3 = BigWorld.player().spaceID, BigWorld.collideSegment, Math.Vector3
+        for _ in xrange(min(n, COVER_PROBES_FRAME)):
+            k = self.next
+            self.next = (k + 1) % n
+            p = m.applyPoint(self.points[k])
+            dx, dy, dz = p.x - cx, p.y - cy, p.z - cz
+            dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+            seen = dist - COVER_GAP
+            if seen <= 1.0:
+                self.blocked[k] = False
+                continue
+            dx, dy, dz = dx / dist, dy / dist, dz / dist
+            self.blocked[k] = scene(space, V3(cx + dx, cy + dy, cz + dz),
+                                    V3(cx + dx * seen, cy + dy * seen, cz + dz * seen),
+                                    SCENE_FLAGS) is not None
+        return sum(self.blocked) >= COVER_HIDE * n
 
 
 class Native(object):
