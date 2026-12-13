@@ -92,7 +92,11 @@ def driving(seconds, **settings):
 
 
 rate5, cells5 = driving(3, quality=8, slice_ms=8, updates_per_sec=5)
-check(set(kinds(refines=True)) == set(['fast']), 'driving: fast passes only %r' % sorted(set(kinds(refines=True))))
+_k = kinds(refines=True)
+print('     driving: %d fast passes, %d sharper ones' % (_k.count('fast'), len(_k) - _k.count('fast')))
+check(_k and _k.count('fast') >= 0.5 * len(_k),
+      'driving: fast passes (a sharper one only when it gets done in time: since 1.19.0 the '
+      'silhouette makes some cheap enough) %r' % sorted(set(_k)))
 rate10, cells10 = driving(3, updates_per_sec=10)
 print('     driving at max: %.1f passes a second of %d cells, %.1f of %d cells'
       % (rate5, cells5, rate10, cells10))

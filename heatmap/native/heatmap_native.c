@@ -117,7 +117,7 @@ typedef struct {
     int gw, gh, n;
     int *order;             /* the spiral order of the cells */
     int pos;                /* the next one */
-    unsigned char *codes, *done, *mask, cat[256];
+    unsigned char *codes, *done, *mask, *hitm, cat[256];   /* hitm: the camera ray hit */
     double cam[3], right[3], up[3], fwd[3], gun[3];
     double tan_x, tan_y, left, top, cw, ch, t0, t1;
     int cover, covered_code, scene_flags;
@@ -147,6 +147,7 @@ static void pass_free(Pass *s)
     PyMem_Free(s->codes);
     PyMem_Free(s->done);
     PyMem_Free(s->mask);
+    PyMem_Free(s->hitm);
     PyMem_Free(s->open);
     PyMem_Free(s->plates);
     PyMem_Free(s->keys);
@@ -232,16 +233,18 @@ static PyObject *native_pass_new(PyObject *self, PyObject *args)
     s->codes = (unsigned char *)PyMem_Malloc(s->n);
     s->done = (unsigned char *)PyMem_Malloc(s->n);
     s->mask = (unsigned char *)PyMem_Malloc(s->n);
+    s->hitm = (unsigned char *)PyMem_Malloc(s->n);
     s->cap_plates = 256;
     s->plates = (PlateEntry *)PyMem_Malloc(sizeof(PlateEntry) * s->cap_plates);
     s->cap_keys = 1024;
     s->keys = (long *)PyMem_Malloc(sizeof(long) * s->cap_keys);
-    if (!s->order || !s->codes || !s->done || !s->mask || !s->plates || !s->keys) {
+    if (!s->order || !s->codes || !s->done || !s->mask || !s->hitm || !s->plates || !s->keys) {
         pass_free(s);
         return PyErr_NoMemory();
     }
     memset(s->codes, 0, s->n);
     memset(s->done, 0, s->n);
+    memset(s->hitm, 0, s->n);
     memcpy(s->mask, mask, s->n);
     memcpy(s->cat, cat, 256);
     memset(s->plates, 0, sizeof(PlateEntry) * s->cap_plates);
@@ -554,6 +557,7 @@ static int cast_cell(Pass *s, int idx, PyObject *v3, PyObject *collide, PyObject
         return PyErr_Occurred() ? -1 : 0;
     }
     s->hit++;
+    s->hitm[idx] = 1;
     first = item(hits, 0);
     dist = first != NULL ? item(first, 0) : NULL;
     if (first) Py_DecRef(first);
@@ -709,11 +713,12 @@ static PyObject *native_pass_run(PyObject *self, PyObject *args)
 
 /* pass_result(state, k) -> (codes, outside cells, hit cells, covered cells, k of the open
  *     points spread over them, how many there are, what the scene call raised or None,
- *     (calls, seconds) of the camera rays, cover rays, occluders, shot rays, shell rules)
+ *     (calls, seconds) of the camera rays, cover rays, occluders, shot rays, shell rules),
+ *     the cells whose camera ray hit the target (1 a byte)
  * The k points are those CoverProbes.set picks: the point k * n // K of the n. */
 static PyObject *native_pass_result(PyObject *self, PyObject *args)
 {
-    PyObject *capsule, *codes, *points, *err, *out;
+    PyObject *capsule, *codes, *points, *err, *out, *hitm;
     int k_want, k;
     Pass *s;
     if (!PyArg_ParseTuple(args, "Oi", &capsule, &k_want))
@@ -724,9 +729,15 @@ static PyObject *native_pass_result(PyObject *self, PyObject *args)
     codes = PyString_FromStringAndSize((const char *)s->codes, s->n);
     if (codes == NULL)
         return NULL;
+    hitm = PyString_FromStringAndSize((const char *)s->hitm, s->n);
+    if (hitm == NULL) {
+        Py_DecRef(codes);
+        return NULL;
+    }
     points = PyList_New(0);
     if (points == NULL) {
         Py_DecRef(codes);
+        Py_DecRef(hitm);
         return NULL;
     }
     if (s->n_open > 0) {
@@ -738,6 +749,7 @@ static PyObject *native_pass_result(PyObject *self, PyObject *args)
             if (p == NULL || PyList_Append(points, p) < 0) {
                 if (p) Py_DecRef(p);
                 Py_DecRef(codes);
+                Py_DecRef(hitm);
                 Py_DecRef(points);
                 return NULL;
             }
@@ -745,11 +757,12 @@ static PyObject *native_pass_result(PyObject *self, PyObject *args)
         }
     }
     err = s->cover_error != NULL ? s->cover_error : none_object;
-    out = Py_BuildValue("(OlllOlO(ldldldldld))", codes, s->outside, s->hit, s->covered, points,
+    out = Py_BuildValue("(OlllOlO(ldldldldld)O)", codes, s->outside, s->hit, s->covered, points,
                         s->n_open, err, s->n_ray, s->t_ray, s->n_scene, s->t_scene,
                         s->n_occluders, s->t_occluders, s->n_shot, s->t_shot, s->n_rules,
-                        s->t_rules);
+                        s->t_rules, hitm);
     Py_DecRef(codes);
+    Py_DecRef(hitm);
     Py_DecRef(points);
     return out;
 }

@@ -85,6 +85,7 @@ import math
 import operator
 import os
 import struct
+import string
 import time
 import traceback
 import zlib
@@ -107,7 +108,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.18.0'
+__version__ = '1.19.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -898,6 +899,94 @@ def _hull2d(points):
     return lower[:-1] + upper[:-1]
 
 
+_OCCUPIED = bytearray(b'1' * 256)
+_OCCUPIED[0] = ord('0')
+_OCCUPIED = bytes(_OCCUPIED)          # a code or a hit -> '1', none -> '0'
+_BITS = string.maketrans(b'01', b'\x00\x01')
+SILHOUETTE_BOX = 0.15                 # the target's box may change by this share of its size
+SILHOUETTE_GROW = 2                   # cells of the last pass the silhouette is widened by: one
+                                      # lost the edge of a track seen at a slant
+
+
+class Silhouette(object):
+    """Where the last pass over a target found it, laid over the target's box then: cells with
+    a code, or whose camera ray hit it (behind cover too), widened by SILHOUETTE_GROW cells. A
+    refining pass over the same scene casts no ray where this says there is nothing: in the
+    game some 70% of the camera rays inside the parts' boxes hit nothing (the boxes are much
+    bigger than the model), and those rays took some 40% of a pass."""
+
+    def __init__(self, target_id, codes, hits, grid, box, scene=None):
+        gw, gh, left, top, cw, ch = grid
+        self.target_id, self.grid, self.box, self.scene = target_id, grid, box, scene
+        grow = SILHOUETTE_GROW
+        pad = '0' * grow
+        width = gw + 2 * grow
+        rows = []
+        codes, hits = bytes(codes), bytes(hits)
+        for j in xrange(gh):
+            a, b = j * gw, (j + 1) * gw
+            v = int(pad + codes[a:b].translate(_OCCUPIED) + pad, 2) | \
+                int(pad + hits[a:b].translate(_OCCUPIED) + pad, 2)
+            w = v
+            for k in xrange(1, grow + 1):
+                w |= (v << k) | (v >> k)
+            rows.append(w)
+        full = (1 << width) - 1
+        fmt = '0%db' % width
+        self.rows = []
+        for j in xrange(gh):
+            v = 0
+            for jj in xrange(max(0, j - grow), min(gh, j + grow + 1)):
+                v |= rows[jj]
+            # a row: a byte a cell, `grow` padding cells before and after, then 1 for "unknown"
+            self.rows.append(bytearray((format(v & full, fmt) + '1').translate(_BITS)))
+
+    def fits(self, target_id, box, scene=None):
+        """Whether it may stand for the target now: the same one, its box about the same, seen
+        from about the same side (within the LOOSE limits a refining pass is begun in: a few
+        tenths of a degree, under a cell on the outline) and its turret and gun still (a
+        turret that turns moves its outline by more than the widening)."""
+        if target_id != self.target_id:
+            return False
+        if scene is not None:
+            if self.scene is None or scene_moved(self.scene, scene, LOOSE, False):
+                return False
+            if len(self.scene[3]) != len(scene[3]) or any(
+                    abs(p[0] - q[0]) + abs(p[1] - q[1]) + abs(p[2] - q[2]) > STILL_PART
+                    for p, q in zip(self.scene[3], scene[3])):
+                return False
+        b = self.box
+        w0, h0, w1, h1 = b[2] - b[0], b[3] - b[1], box[2] - box[0], box[3] - box[1]
+        return (w0 > 0.0 and h0 > 0.0 and abs(w1 / w0 - 1.0) < SILHOUETTE_BOX
+                and abs(h1 / h0 - 1.0) < SILHOUETTE_BOX)
+
+    def limit(self, grid, box):
+        """row(j) -> bytearray of a grid's row j: 1 where the target may be. The grid's cells are
+        taken to the old one through the target's box, then and now."""
+        gw, gh, left, top, cw, ch = grid
+        pgw, pgh, pleft, ptop, pcw, pch = self.grid
+        b, pb = box, self.box
+        sx = (pb[2] - pb[0]) / (b[2] - b[0])
+        sy = (pb[3] - pb[1]) / (b[3] - b[1])
+        grow = SILHOUETTE_GROW
+        unknown = pgw + 2 * grow
+        cols = []
+        for i in xrange(gw):
+            x = pb[0] + (left + (i + 0.5) * cw - b[0]) * sx
+            k = int(math.floor((x - pleft) / pcw))
+            cols.append(k + grow if 0 <= k < pgw else unknown)
+        everywhere = bytearray(b'\x01' * gw)
+        rows = self.rows
+
+        def row(j):
+            y = pb[1] + (top - (j + 0.5) * ch - b[1]) * sy
+            k = int(math.floor((ptop - y) / pch))
+            if not 0 <= k < pgh:
+                return everywhere
+            return bytearray(map(rows[k].__getitem__, cols))
+        return row
+
+
 class Footprint(object):
     """Where on a grid the target can be. The collision model lies within the boxes of its
     parts, so a ray through a cell's centre outside the screen outlines of all of them misses:
@@ -917,6 +1006,8 @@ class Footprint(object):
                                     for c in corners))
         self.rows = [None] * gh
         self.hulls = None
+        self.limit = None       # row(j) of the last pass's Silhouette, when it stands
+        self.skipped = 0        # cells in the parts' outlines it left out
         if len(corners) != 8 * len(PARTS):
             return
         px, py, pz = view.pos
@@ -944,15 +1035,34 @@ class Footprint(object):
         m = self.rows[j]
         if m is not None:
             return m
+        if self.limit is not None and self.hulls is not None:
+            # only the hull and the turret are narrowed: a coarse pass may miss a thin gun
+            # barrel or the edge of a track seen at a slant with every ray (PARTS: chassis,
+            # hull, turret, gun)
+            m = self._outlines(j, self.hulls[1:3])
+            if any(m):
+                lim = self.limit(j)
+                before = sum(m)
+                m = bytearray([a & b for a, b in zip(m, lim)])
+                self.skipped += before - sum(m)
+            thin = self._outlines(j, self.hulls[:1] + self.hulls[3:])
+            if any(thin):
+                m = bytearray([a | b for a, b in zip(m, thin)])
+        else:
+            m = self._outlines(j)
+        self.rows[j] = m
+        return m
+
+    def _outlines(self, j, hulls=None):
+        """The row within the outlines of the parts (of those hulls: all of them by default)."""
         gw = self.gw
         if self.hulls is None:
-            m = self.rows[j] = bytearray(b'\x01' * gw)
-            return m
+            return bytearray(b'\x01' * gw)
         m = bytearray(gw)
         yc = self.top - (j + 0.5) * self.ch
         lo_y, hi_y = yc - self.pad_y, yc + self.pad_y
         left, cw, pad_x = self.left, self.cw, self.pad_x
-        for hull in self.hulls:
+        for hull in (self.hulls if hulls is None else hulls):
             # the hull's extent in x over the band lo_y..hi_y: its corners in the band and
             # where its edges cross the band's borders
             x0, x1 = 1e9, -1e9
@@ -979,7 +1089,6 @@ class Footprint(object):
             b = min(gw - 1, int(math.floor((x1 + pad_x - left) / cw - 0.5)))
             if a <= b:
                 m[a:b + 1] = b'\x01' * (b - a + 1)
-        self.rows[j] = m
         return m
 
 
@@ -4210,6 +4319,7 @@ class Heatmap(object):
         self.cur_box = None
         self.probes = CoverProbes()   # the open armor of the map on the screen, for cover
         self.engine_times = None  # (calls, seconds) of the engine in the last C pass, by kind
+        self.silhouette = None    # where the last pass found its target (Silhouette)
         self.cover_drops = 0      # maps dropped because their target went behind cover
         self.palette = self._make_palette()
         self.use_game_rules = True
@@ -4484,6 +4594,7 @@ class Heatmap(object):
         self.pic = None
         self.last_key = None
         self.grid = self.mark_uv = None
+        self.silhouette = None
         self.probes.clear()
         self._hide()
 
@@ -4891,8 +5002,13 @@ class Heatmap(object):
             aim = (disp, per_disp, self._mark_cell(box, (left, top, cw, ch)))
         self.job_scene, self.job_fine = scene, level > 0
         grid = (gw, gh, left, top, cw, ch)
+        foot = Footprint(view, corners, grid)
+        sil = self.silhouette
+        if level > 0 and sil is not None and sil.fits(target.id, box, scene):
+            # refining the same scene: no rays where the last pass found nothing
+            foot.limit = sil.limit(grid, box)
         self.job = self._pass(target, view, grid, span, box, rules, full_pp, gun,
-                              (scene, full, level), he_result, aim, Footprint(view, corners, grid))
+                              (scene, full, level), he_result, aim, foot)
 
     @staticmethod
     def _dispersion(player):
@@ -4978,6 +5094,7 @@ class Heatmap(object):
         get_mat = target.getMatinfo
         mats = {}
         codes = bytearray(gw * gh)
+        hit_mask = bytearray(gw * gh)       # 1 = the camera ray hit the target
         done_mask = bytearray(gw * gh)      # 1 = computed or filled by adaptive skip
         plate_cache = {}                     # (hit signature) -> shot code
         open_points = []                     # the open cells' points, the target's coordinates
@@ -5043,7 +5160,7 @@ class Heatmap(object):
                     drift.postMultiply(now)
                     drift_t = _affine(drift)
             (codes, outside_cells, hit_cells, covered_cells, points, n_open,
-             cover_error, engine) = fast.pass_result(state, COVER_PROBES)
+             cover_error, engine, hit_mask) = fast.pass_result(state, COVER_PROBES)
             self.engine_times = engine
             codes = bytearray(codes)
             open_points = [base_inv.applyPoint(V3(*p)) for p in points]
@@ -5159,6 +5276,7 @@ class Heatmap(object):
             hits = collide(a, b)
             if hits:
                 hit_cells += 1
+                hit_mask[idx] = 1
                 d0 = hits[0][0]
                 # cover first: a cell hidden and not drawn needs no shell
                 hidden = False
@@ -5284,6 +5402,8 @@ class Heatmap(object):
                     frames += 1
             png = out[0]
         self.probes.set(target.id, open_points)
+        self.silhouette = Silhouette(target.id, codes, hit_mask, (gw, gh, left, top, cw, ch), box,
+                                     done[0])
         self._publish(target, codes, gw, gh, (left, top, gw * cw, gh * ch), box, mark, png)
         took = max(BigWorld.time() - self.pass_start, 1e-3)
         self.last_key = done + (took,)
@@ -5291,7 +5411,8 @@ class Heatmap(object):
         work += clock() - slice_start
         # the cost of a cell on this computer, for sizing the fast passes: follow it, but do
         # not let one odd pass throw it far
-        sample = cast / (gw * gh)
+        # (as if without the silhouette: the fast passes, sized by it, go without one)
+        sample = cast / max(1, gw * gh - foot.skipped)
         if 0.5 < sample / self.cost < 2.0:
             self.cost = self.cost * 0.7 + sample * 0.3
         else:
@@ -5309,10 +5430,12 @@ class Heatmap(object):
         kind = 'fine pass' if done[1] else 'refine pass' if fine else 'fast pass'
         if self.cfg['debug'] or kind not in self.logged:
             self.logged.add(kind)
-            log('%s %d: %s grid %dx%d, %d cells outside the parts, %d cells on armor, %d of them '
+            log('%s %d: %s grid %dx%d, %d cells outside the parts (%d of them by the last pass), '
+                '%d cells on armor, %d of them '
                 'behind cover, %s pen %.0f mm, %.1f ms of work in %d frames, %.2f s; a cell '
                 'costs %.1f us'
                 % (kind, self.passes, target.typeDescriptor.type.name, gw, gh, outside_cells,
+                   foot.skipped,
                    hit_cells, covered_cells, shell.kind, full_pp, work * 1000.0, frames, took,
                    self.cost * 1e6))
             if self.engine_times is not None:

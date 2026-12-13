@@ -23,12 +23,13 @@ check(module is not None and module.version() == 2 and g.native.pass_module() is
       'the helpers can cast a pass')
 
 
-def run_pass(native, slices=False, move=None, level=8):
+def run_pass(native, slices=False, move=None, level=8, sil=None):
     """One pass over the target as it stands, to the end; its published codes. slices: give
     it no time, so it yields after every cell it may; move: (dx, dz) the target drives at the
     first yield."""
     g.native.module = module if native else None
     g.job = None
+    g.silhouette = sil
     view = hm.View()
     corners = hm.target_corners(enemy)
     box = view.box(corners)
@@ -81,6 +82,25 @@ check(len(probes_c) == len(probes_py) and all(
 c_sliced, n_sliced, _ = run_pass(True, slices=True)
 check(c_sliced == c and n_sliced > 100,
       'given no time it yields after every cell (%d slices) and ends the same' % n_sliced)
+
+# the silhouette of a coarse pass: a refining pass casts fewer rays and draws the same map
+silhouettes = []
+for native in (False, True):
+    g.cost = 30e-6
+    run_pass(native, level=0)
+    sil = g.silhouette
+    calls = enemy.appearance.collisions.calls
+    narrowed, _, _ = run_pass(native, sil=sil)
+    silhouettes.append((narrowed, enemy.appearance.collisions.calls - calls))
+check(silhouettes[0][0] == silhouettes[1][0] == c and silhouettes[0][1] == silhouettes[1][1] < c_calls,
+      'refining over the last silhouette: the same map, %d engine calls instead of %d (C as Python)'
+      % (silhouettes[1][1], c_calls))
+other = hm.Silhouette(enemy.id + 1, bytearray(4), bytearray(4), (2, 2, 0.0, 0.0, 0.1, 0.1),
+                      (0.0, 0.0, 1.0, 1.0))
+check(not other.fits(enemy.id, (0.0, 0.0, 1.0, 1.0)) and
+      not hm.Silhouette(enemy.id, bytearray(4), bytearray(4), (2, 2, 0.0, 0.0, 0.1, 0.1),
+                        (0.0, 0.0, 1.0, 1.0)).fits(enemy.id, (0.0, 0.0, 1.5, 1.0)),
+      'a silhouette stands only for its own target, its box about the same')
 
 # timing on this computer (the engine here is the Python mock: C saves the rest of the loop)
 hm_clock = time.clock
