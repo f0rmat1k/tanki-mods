@@ -357,7 +357,7 @@ def main():
     url = publish(tag, '%s %s' % (a.mod, version), path, a.notes or tag)
     # the code of the version goes into git with it (pushed with the manifest below)
     commit_code(spec['version_file'].split('/')[0],
-                '%s %s%s' % (a.mod, version, (': ' + a.notes) if a.notes else ''))
+                '%s %s%s' % (a.mod, version, ('\n\n' + a.notes) if a.notes else ''))
     entry = {'version': version, 'url': url, 'file': os.path.basename(path),
              'size': os.path.getsize(path), 'sha256': sha256(path)}
     manifest = load_manifest()
