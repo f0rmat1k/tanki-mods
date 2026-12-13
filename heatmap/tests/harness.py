@@ -616,7 +616,7 @@ def publish(target, codes, gw, gh, rect, box, mark=None, png=None):
     ALL.append(entry)
     FINE[id(entry)] = ('fast' if not g.job_fine else 'fine' if JOB_FULL[0] else 'refine')
     if png is not None:
-        PNGS.append((png, hm._png_from_codes(codes, gw, gh, g.palette)))
+        PNGS.append((png, hm.map_from_codes(codes, gw, gh, g.palette)))
     orig_publish(target, codes, gw, gh, rect, box, mark, png)
 
 
@@ -677,6 +677,38 @@ def click(action, at=0.5, down=True):
 
 def saved():
     return json.load(open(CONFIG))
+
+
+def image_rgba(data):
+    """(w, h, RGBA pixels with the top row first) of one of the mod's pictures, DDS or PNG."""
+    import struct as _s
+    import zlib as _z
+    if data[:4] == b'DDS ':
+        size, flags, h, w, pitch = _s.unpack('<5I', data[4:24])
+        bits, rmask, gmask, bmask, amask = _s.unpack('<5I', data[88:108])
+        assert (size, pitch, bits, rmask, amask) == (124, w * 4, 32, 0xFF0000, 0xFF000000)
+        px = bytearray(data[128:])
+        assert len(px) == w * h * 4, 'DDS of %dx%d: %d bytes of pixels' % (w, h, len(px))
+        px[0::4], px[2::4] = px[2::4], px[0::4]
+        return w, h, bytes(px)
+    p, idat, w, h = 8, b'', 0, 0
+    while p < len(data):
+        n = _s.unpack('>I', data[p:p + 4])[0]
+        tag, body = data[p + 4:p + 8], data[p + 8:p + 8 + n]
+        if tag == b'IHDR':
+            w, h = _s.unpack('>2I', body[:8])
+        elif tag == b'IDAT':
+            idat += body
+        p += 12 + n
+    raw, row = _z.decompress(idat), 1 + 4 * w
+    return w, h, b''.join(raw[y * row + 1:(y + 1) * row] for y in xrange(h))
+
+
+def save_png(path, name):
+    """One of the mod's pictures (DDS or PNG) into OUT as a PNG to look at."""
+    w, h, px = image_rgba(open(path, 'rb').read())
+    open(os.path.join(OUT, name), 'wb').write(
+        hm.png_rgba(w, h, [px[y * w * 4:(y + 1) * w * 4] for y in xrange(h)]))
 
 
 def panel_png(name):

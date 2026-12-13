@@ -107,7 +107,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.14.0'
+__version__ = '1.15.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -172,6 +172,9 @@ DEFAULTS = {
     'spot_light_y': 150,      # ... and up from its bottom, on a screen 1080 lines high
     '_camo': {},              # concealment of your vehicles from the hangar: measured, not set
     'native': True,           # use the native helpers (needs the bridge OpenWG loads with XVM)
+    'dds_maps': True,         # the maps and the compass as uncompressed DDS, not PNG: the engine
+                              # loads them without decoding, and the antivirus does not hold up
+                              # every new picture (some 2 ms each); false: PNG as before 1.15.0
     'debug': False,
 }
 
@@ -402,6 +405,7 @@ def _load_config(root):
             _save_config(root, cfg)
     except Exception:
         log('config error', traceback.format_exc())
+    MAP_EXT[0] = '.dds' if cfg.get('dds_maps', True) else '.png'
     return cfg
 
 
@@ -534,12 +538,41 @@ def png_rgba(w, h, rows):
 
 
 PNG_ROWS = 16             # rows of a picture encoded between two looks at the clock
+# the pictures that change all the time (the maps, the compass): '.dds' or '.png' (dds_maps)
+MAP_EXT = ['.dds']
+DDS_HEADER = '<4s7I44x8I5I'
 
 
-def png_steps(codes, gw, gh, palette, out):
-    """_png_from_codes in steps of PNG_ROWS rows, a yield after each, the PNG appended to out
-    at the end: a big map (1024x768 takes some 25 ms) is encoded over several frames."""
+def dds_rgba(w, h, raw):
+    """An uncompressed DDS (B8G8R8A8, no mipmaps) of raw: w * h RGBA pixels, the top row first.
+    The engine takes it as it is, with nothing to decode; and unlike a new PNG the antivirus
+    does not read it before the engine may (some 2 ms a picture on Windows Defender)."""
+    px = bytearray(raw)
+    px[0::4], px[2::4] = px[2::4], px[0::4]
+    return struct.pack(DDS_HEADER, b'DDS ', 124, 0x100F, h, w, w * 4, 0, 0,
+                       32, 0x41, 0, 32, 0xFF0000, 0xFF00, 0xFF, 0xFF000000,
+                       0x1000, 0, 0, 0, 0) + bytes(px)
+
+
+def map_rgba(w, h, rows):
+    """A picture that changes all the time, in the format of MAP_EXT; rows: h strings of w RGBA
+    pixels each."""
+    if MAP_EXT[0] == '.dds':
+        return dds_rgba(w, h, b''.join(rows))
+    return png_rgba(w, h, rows)
+
+
+def map_steps(codes, gw, gh, palette, out):
+    """map_from_codes in steps of PNG_ROWS rows, a yield after each, the picture appended to out
+    at the end: a big map (1024x768 takes some 25 ms as a PNG) is encoded over several frames."""
     pick = palette.__getitem__
+    if MAP_EXT[0] == '.dds':
+        parts = []
+        for j0 in xrange(0, gh, PNG_ROWS):
+            parts.append(b''.join(map(pick, codes[j0 * gw:min(gh, j0 + PNG_ROWS) * gw])))
+            yield
+        out.append(dds_rgba(gw, gh, b''.join(parts)))
+        return
     z = zlib.compressobj(1)
     parts = []
     for j0 in xrange(0, gh, PNG_ROWS):
@@ -557,9 +590,11 @@ def png_steps(codes, gw, gh, palette, out):
                chunk(b'IDAT', b''.join(parts)) + chunk(b'IEND', b''))
 
 
-def _png_from_codes(codes, gw, gh, palette):
-    """PNG from a codes grid + palette list."""
+def map_from_codes(codes, gw, gh, palette):
+    """The picture of a codes grid + palette list, in the format of MAP_EXT."""
     pick = palette.__getitem__
+    if MAP_EXT[0] == '.dds':
+        return dds_rgba(gw, gh, b''.join(map(pick, codes)))
     raw = b''.join([b'\x00' + b''.join(map(pick, codes[j * gw:(j + 1) * gw]))
                     for j in xrange(gh)])
     def chunk(tag, body):
@@ -1321,6 +1356,12 @@ class Canvas(object):
         return png_rgba(self.w, self.h, [bytes(self.px[y * row:(y + 1) * row])
                                          for y in xrange(self.h)])
 
+    def map_image(self):
+        """The picture in the format of MAP_EXT (for one that changes all the time)."""
+        if MAP_EXT[0] == '.dds':
+            return dds_rgba(self.w, self.h, bytes(self.px))
+        return self.png()
+
 
 def render_panel(cfg, res, font, measured=None):
     """The settings panel as (png, w, h, hits); hits: [((x0, y0, x1, y1), action)] in panel
@@ -1788,7 +1829,7 @@ class SecondaryOverlay(object):
         sig = (gw, gh, bytes(codes))
         if sig != self.pic_sig or self.comp is None:
             if png is None:
-                png = _png_from_codes(codes, gw, gh, self.owner.palette)
+                png = map_from_codes(codes, gw, gh, self.owner.palette)
             self.owner._display_map(self, 's', png, 3)
             self.pic_sig = sig
         self.pic = (target.id, rect, box)
@@ -2033,7 +2074,7 @@ class SecondaryOverlay(object):
         png = None
         if any(codes) and ((gw, gh, bytes(codes)) != self.pic_sig or self.comp is None):
             out = []
-            for _ in png_steps(codes, gw, gh, owner.palette, out):
+            for _ in map_steps(codes, gw, gh, owner.palette, out):
                 if time.clock() > self.deadline:
                     yield
             png = out[0]
@@ -2177,7 +2218,7 @@ class XrayOverlay(object):
 
         sig = (gw, gh, rows)
         if sig != self.pic_sig or self.comp is None:
-            self.owner._display_map(self, 'xr', png_rgba(gw, gh, rows), 2)
+            self.owner._display_map(self, 'xr', map_rgba(gw, gh, rows), 2)
             self.pic_sig = sig
         rect = (left, top, gw * cw, gh * ch)
         self.pic = (target.id, rect, box)
@@ -3186,9 +3227,9 @@ class OwnFront(object):
         if sig == self.sig and self.comp is not None:
             self._place(gw, gh)
             return
-        png = _png_from_codes(codes, gw, gh, self.palette())
+        png = map_from_codes(codes, gw, gh, self.palette())
         self.counter += 1
-        name = 'hm_front_%d_%d.png' % (os.getpid(), self.counter)
+        name = 'hm_front_%d_%d%s' % (os.getpid(), self.counter, MAP_EXT[0])
         with open(os.path.join(owner.cache_dir, name), 'wb') as f:
             f.write(png)
         tex = '%s/%s' % (owner.cache_vfs, name)
@@ -3400,7 +3441,7 @@ def compass_png(size, bearings):
             x, y = r + sx * s, r + sy * s
             c.rect(int(x) - width // 2, int(y) - width // 2, int(x) + (width + 1) // 2,
                    int(y) + (width + 1) // 2, COMPASS_RGB + (255,))
-    return c.png(), size, size
+    return c.map_image(), size, size
 
 
 def turn_side(view, points, half):
@@ -4022,8 +4063,9 @@ class SpotLight(object):
         owner = self.owner
         size = max(16, int(round(COMPASS_SIZE * k)))
         png, w, h = compass_png(size, [a * COMPASS_STEP for a in aims])
-        name = 'hm_compass_%d_%d.png' % (os.getpid(), len(self.compass_files) and
-                                         int(self.compass_files[-1].split('_')[-1][:-4]) + 1)
+        name = 'hm_compass_%d_%d%s' % (os.getpid(), len(self.compass_files) and
+                                       int(self.compass_files[-1].split('_')[-1][:-4]) + 1,
+                                       MAP_EXT[0])
         with open(os.path.join(owner.cache_dir, name), 'wb') as f:
             f.write(png)
         self.compass_files.append(name)
@@ -4181,7 +4223,7 @@ class Heatmap(object):
         self._xray_first = False
         self._background_busy = False
         self._map_written = False
-        self._texture_peak = 0.0
+        self._texture_peak = self._texture_load = 0.0
         self._map_advanced = False
         self._background_wait = 0
         self.frame_no = 0
@@ -4222,7 +4264,7 @@ class Heatmap(object):
         if not self.cache_dir or not os.path.isdir(self.cache_dir):
             return
         for f in os.listdir(self.cache_dir):
-            if f.startswith('hm_') and f.endswith('.png'):
+            if f.startswith('hm_') and f.endswith(('.png', '.dds')):
                 try:
                     os.remove(os.path.join(self.cache_dir, f))
                 except OSError:
@@ -4235,7 +4277,7 @@ class Heatmap(object):
         started = time.clock()
         files = overlay.files
         self.counter += 1
-        name = 'hm_%s%d_%d.png' % (prefix, os.getpid(), self.counter)
+        name = 'hm_%s%d_%d%s' % (prefix, os.getpid(), self.counter, MAP_EXT[0])
         with open(os.path.join(self.cache_dir, name), 'wb') as f:
             f.write(png)
         files.append(name)
@@ -4250,8 +4292,11 @@ class Heatmap(object):
             ResMgr.purge(tex)
         except Exception:
             pass
+        loading = time.clock()
         overlay._component(tex)
-        self._texture_peak = max(self._texture_peak, time.clock() - started)
+        done = time.clock()
+        if done - started > self._texture_peak:
+            self._texture_peak, self._texture_load = done - started, done - loading
 
     # ---- picture ----
 
@@ -4336,7 +4381,7 @@ class Heatmap(object):
         sig = (gw, gh, bytes(codes), id(self.palette))
         if sig != self.pic_sig or self.comp is None:
             if png is None:
-                png = _png_from_codes(codes, gw, gh, self.palette)
+                png = map_from_codes(codes, gw, gh, self.palette)
             self._display_map(self, '', png, 3)
             self.pic_sig = sig
         self.pic = (target.id, rect, box, mark)
@@ -5140,7 +5185,7 @@ class Heatmap(object):
         png = None
         if self._needs_png(codes, gw, gh):
             out = []
-            for _ in png_steps(codes, gw, gh, self.palette, out):
+            for _ in map_steps(codes, gw, gh, self.palette, out):
                 if clock() > self.deadline:
                     work += clock() - slice_start
                     yield
@@ -5428,11 +5473,13 @@ class Heatmap(object):
             n = float(p[1])
             log('frames: %.0f a second with the mod at work; it took %.2f ms a frame (heatmap '
                 '%.2f, other maps %.2f, marks %.2f, light %.2f), %.2f ms at most (%.2f, %.2f, '
-                '%.2f, %.2f); budget %.2f ms; peak texture update %.2f ms'
+                '%.2f, %.2f); budget %.2f ms; peak texture update %.2f ms (the engine load %.2f, '
+                'pictures %s)'
                 % ((n / (now - p[0]), sum(p[2]) / n * 1e3) + tuple(v / n * 1e3 for v in p[2])
                    + (p[3] * 1e3,) + tuple(v * 1e3 for v in p[4])
-                   + (self._slice() * 1e3, self._texture_peak * 1e3)))
-            self._texture_peak = 0.0
+                   + (self._slice() * 1e3, self._texture_peak * 1e3,
+                      self._texture_load * 1e3, MAP_EXT[0][1:])))
+            self._texture_peak = self._texture_load = 0.0
             self.prof = [now, 0, [0.0] * 4, 0.0, [0.0] * 4]
 
     @staticmethod
@@ -5718,7 +5765,7 @@ class Heatmap(object):
         self._rough.clear()
         self._background_wait = 0
         self._background_busy = False
-        self._texture_peak = 0.0
+        self._texture_peak = self._texture_load = 0.0
         self.prof = None
         self.drums = {}
         self.spot.destroy()

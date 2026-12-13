@@ -152,28 +152,11 @@ check([hm.count_rgb(k) for k in (0, 1, 2, 3, 7)] ==
 
 
 def png_colours(path):
-    """The colours of the solid pixels of one of the mod's PNGs (RGBA rows, no filter)."""
-    import struct as _s
-    import zlib as _z
-    data = open(path, 'rb').read()
-    p, idat, w = 8, b'', 0
-    while p < len(data):
-        n = _s.unpack('>I', data[p:p + 4])[0]
-        tag, body = data[p + 4:p + 8], data[p + 8:p + 8 + n]
-        if tag == b'IHDR':
-            w = _s.unpack('>I', body[:4])[0]
-        elif tag == b'IDAT':
-            idat += body
-        p += 12 + n
-    raw = bytearray(_z.decompress(idat))
-    row = 1 + 4 * w
-    out = set()
-    for r in xrange(len(raw) // row):
-        for i in xrange(w):
-            o = r * row + 1 + 4 * i
-            if raw[o + 3] == 255:
-                out.add((raw[o], raw[o + 1], raw[o + 2]))
-    return out
+    """The colours of the solid pixels of one of the mod's pictures (PNG or DDS)."""
+    w, h, raw = image_rgba(open(path, 'rb').read())
+    raw = bytearray(raw)
+    return set((raw[o], raw[o + 1], raw[o + 2]) for o in xrange(0, len(raw), 4)
+               if raw[o + 3] == 255)
 
 
 # the pictures themselves have those colours: the number of 1 is green, of 3 red, of 0 grey
@@ -390,8 +373,8 @@ nc = g.spot.count_comp
 check(abs((nc.position[0] + nc.width / 1920.0) - (comp_c.position[0] + comp_c.width / 1920.0))
       < 0.01 and nc.position[1] - nc.height * 2.0 / 1080 > comp_c.position[1],
       'the count stands over the compass')
-with open(os.path.join(CACHE, comp_c.textureName.split('/')[-1]), 'rb') as f:
-    open(os.path.join(OUT, 'compass_ahead.png'), 'wb').write(f.read())
+check(comp_c.textureName.endswith('.dds'), 'the compass is a DDS')
+save_png(os.path.join(CACHE, comp_c.textureName.split('/')[-1]), 'compass_ahead.png')
 check(hm.COMPASS_RGB in png_colours(os.path.join(CACHE, comp_c.textureName.split('/')[-1])),
       'the line is red')
 spotter.turret_yaw = math.radians(20.0)       # its gun turned away
@@ -402,8 +385,7 @@ STATE.cam = look_at((0.0, 6.0, -12.0), (-200.0, 1.5, 22.0))     # the camera tur
 frames(10)
 check(len(g.spot.placed[6]) == 1 and g.spot.placed[6][0] > 10,
       'the camera turned left: the line points right (%r steps)' % (g.spot.placed[6],))
-with open(os.path.join(CACHE, g.spot.compass_comp.textureName.split('/')[-1]), 'rb') as f:
-    open(os.path.join(OUT, 'compass_right.png'), 'wb').write(f.read())
+save_png(os.path.join(CACHE, g.spot.compass_comp.textureName.split('/')[-1]), 'compass_right.png')
 STATE.cam = look_at((0.0, 6.0, -12.0), (0.0, 1.5, 22.0))
 frames(10)
 check(len([f for f in os.listdir(CACHE) if f.startswith('hm_compass_')]) <= 3,

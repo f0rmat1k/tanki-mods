@@ -83,26 +83,10 @@ cols_hit = [i for i in range(gw) if any(codes[j * gw + i] != '\x00' for j in ran
 check(rows_hit[0] <= 1 and rows_hit[-1] >= gh - 2 and cols_hit[0] <= 1 and cols_hit[-1] >= gw - 2,
       'silhouette fills the box (rows %d-%d of %d, columns %d-%d of %d)'
       % (rows_hit[0], rows_hit[-1], gh, cols_hit[0], cols_hit[-1], gw))
-png = [f for f in os.listdir(CACHE) if f.endswith('.png')]
-check(len(png) == min(3, len(PUBLISHED)), 'a PNG per picture in the cache, the last three kept')
-
-
-def png_pixels(data):
-    """(IHDR, the pixel rows) of a PNG."""
-    import zlib as _z
-    p, idat, ihdr = 8, b'', None
-    while p < len(data):
-        n = struct.unpack('>I', data[p:p + 4])[0]
-        tag, body = data[p + 4:p + 8], data[p + 8:p + 8 + n]
-        if tag == b'IHDR':
-            ihdr = body
-        elif tag == b'IDAT':
-            idat += body
-        p += 12 + n
-    return ihdr, _z.decompress(idat)
-
-
-import struct  # noqa: E402
+png = [f for f in os.listdir(CACHE) if f.endswith(hm.MAP_EXT[0])]
+check(hm.MAP_EXT == ['.dds'] and len(png) == min(3, len(PUBLISHED)),
+      'a DDS per picture in the cache, the last three kept')
+png_pixels = image_rgba
 check(PNGS and all(png_pixels(a) == png_pixels(b) for a, b in PNGS),
       'the maps encoded a slice at a time are the same pictures (%d)' % len(PNGS))
 
@@ -128,13 +112,27 @@ print('     the first cell of a 1024x768 grid: %.3f ms; sorting 300x200 took %.1
 check(t_first < 0.001, 'a pass starts at once on any grid')
 big_codes = bytearray(b'\x01\x02\x03\x00' * (1024 * 768 // 4))
 steps, out = 0, []
-for _ in hm.png_steps(big_codes, 1024, 768, g.palette, out):
+t0 = time.clock()
+for _ in hm.map_steps(big_codes, 1024, 768, g.palette, out):
     steps += 1
+t_dds = time.clock() - t0
 check(steps == 768 // hm.PNG_ROWS and png_pixels(out[0]) ==
-      png_pixels(hm._png_from_codes(big_codes, 1024, 768, g.palette)),
+      png_pixels(hm.map_from_codes(big_codes, 1024, 768, g.palette)),
       'a 1024x768 map is encoded in %d steps, the same picture' % steps)
-shutil.copy(os.path.join(CACHE, g.files[-1]), os.path.join(OUT, 'ap.png'))
-shutil.copy(os.path.join(CACHE, g.files[0]), os.path.join(OUT, 'ap_fast.png'))
+check(png_pixels(out[0])[2][:16] == b''.join(g.palette[c] for c in (1, 2, 3, 0)),
+      'the DDS has the colours of the palette (B and R swapped back)')
+hm.MAP_EXT[0] = '.png'
+png_out = []
+t0 = time.clock()
+for _ in hm.map_steps(big_codes, 1024, 768, g.palette, png_out):
+    pass
+t_png = time.clock() - t0
+check(png_out[0][:8] == b'\x89PNG\r\n\x1a\n' and png_pixels(png_out[0]) == png_pixels(out[0]),
+      'dds_maps false: the same picture as a PNG')
+hm.MAP_EXT[0] = '.dds'
+print('     encoding 1024x768: DDS %.1f ms, PNG %.1f ms' % (t_dds * 1e3, t_png * 1e3))
+save_png(os.path.join(CACHE, g.files[-1]), 'ap.png')
+save_png(os.path.join(CACHE, g.files[0]), 'ap_fast.png')
 game_codes = codes
 
 # add extra enemies so _count_on_screen > FOCUS_FEW and boost=1.0 for the rest of the tests
@@ -291,8 +289,8 @@ STATE.player.shot.piercingPower = (250.0, 250.0)
 n_before = len(PUBLISHED)
 frames(300)
 check(len(PUBLISHED) > n_before, 'HEAT pass')
-shutil.copy(os.path.join(CACHE, sorted(os.listdir(CACHE), key=lambda f: int(f.split('_')[2][:-4]))[-1]),
-            os.path.join(OUT, 'heat.png'))
+save_png(os.path.join(CACHE, sorted(os.listdir(CACHE), key=lambda f: int(f.split('_')[2][:-4]))[-1]),
+         'heat.png')
 STATE.player.shell.kind, STATE.player.shell.compactDescr = 'HIGH_EXPLOSIVE', 1003
 STATE.player.shell.type.mechanics = 'MODERN'
 STATE.player.shot.piercingPower = (90.0, 90.0)

@@ -109,7 +109,7 @@ check(len(gone) > 100 and len(kept) > 100 and _wall_mismatched <= gw,
       'the part behind the wall is left out, the rest is unchanged (%d mismatched)' % _wall_mismatched)
 check(max(i % gw for i in gone if i // gw > gh // 2) < min(i % gw for i in kept if i // gw > gh // 2),
       'the hidden part is the one on the wall side')
-shutil.copy(os.path.join(CACHE, g.files[-1]), os.path.join(OUT, 'cover.png'))
+save_png(os.path.join(CACHE, g.files[-1]), 'cover.png')
 g.cfg['covered_alpha'] = 0.2
 g.apply_settings({})
 frames(600)
@@ -124,7 +124,7 @@ pal_alphas = set(ord(g.palette[c][3]) for c in set(ord(b) for b in PUBLISHED[-1]
 check(len(dimmed) >= len(gone) - gw and len(pal_alphas) >= 2,
       'covered_alpha draws the hidden part dimmed instead (%d of %d, palette alphas %r)'
       % (len(dimmed), len(gone), sorted(pal_alphas)))
-shutil.copy(os.path.join(CACHE, g.files[-1]), os.path.join(OUT, 'cover_dim.png'))
+save_png(os.path.join(CACHE, g.files[-1]), 'cover_dim.png')
 g.cfg['covered_alpha'] = 0.0
 calls = WALL['calls']
 check(click(('toggle', 'hide_covered')) is True and g.cfg['hide_covered'] is False

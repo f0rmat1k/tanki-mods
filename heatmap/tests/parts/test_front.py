@@ -23,7 +23,7 @@ check(abs(c.position[0] - hm.FRONT_X) < 1e-6 and abs(c.position[1] - hm.FRONT_TO
       and c.position[0] > 0.0,
       'it stands beside the crosshair, not on it (%r)' % (c.position,))
 check(c.width > 60 and c.height > 40, 'its size in pixels (%dx%d)' % (c.width, c.height))
-shutil.copy(os.path.join(CACHE, g.front.files[-1]), os.path.join(OUT, 'front_preview.png'))
+save_png(os.path.join(CACHE, g.front.files[-1]), 'front_preview.png')
 
 # it keeps its own detail and its own opacity: the quality slider and the transparency setting
 # belong to the main map and leave this picture alone
