@@ -84,8 +84,8 @@ check(rows_hit[0] <= 1 and rows_hit[-1] >= gh - 2 and cols_hit[0] <= 1 and cols_
       'silhouette fills the box (rows %d-%d of %d, columns %d-%d of %d)'
       % (rows_hit[0], rows_hit[-1], gh, cols_hit[0], cols_hit[-1], gw))
 png = [f for f in os.listdir(CACHE) if f.endswith(hm.MAP_EXT[0])]
-check(hm.MAP_EXT == ['.dds'] and len(png) == min(3, len(PUBLISHED)),
-      'a DDS per picture in the cache, the last three kept')
+check(hm.MAP_EXT == ['.png'] and len(png) == min(3, len(PUBLISHED)),
+      'a PNG per picture in the cache (maps_dds off by default), the last three kept')
 png_pixels = image_rgba
 check(PNGS and all(png_pixels(a) == png_pixels(b) for a, b in PNGS),
       'the maps encoded a slice at a time are the same pictures (%d)' % len(PNGS))
@@ -112,6 +112,7 @@ print('     the first cell of a 1024x768 grid: %.3f ms; sorting 300x200 took %.1
 check(t_first < 0.001, 'a pass starts at once on any grid')
 big_codes = bytearray(b'\x01\x02\x03\x00' * (1024 * 768 // 4))
 steps, out = 0, []
+hm.MAP_EXT[0] = '.dds'
 t0 = time.clock()
 for _ in hm.map_steps(big_codes, 1024, 768, g.palette, out):
     steps += 1
@@ -128,8 +129,7 @@ for _ in hm.map_steps(big_codes, 1024, 768, g.palette, png_out):
     pass
 t_png = time.clock() - t0
 check(png_out[0][:8] == b'\x89PNG\r\n\x1a\n' and png_pixels(png_out[0]) == png_pixels(out[0]),
-      'dds_maps false: the same picture as a PNG')
-hm.MAP_EXT[0] = '.dds'
+      'maps_dds false: the same picture as a PNG')
 print('     encoding 1024x768: DDS %.1f ms, PNG %.1f ms' % (t_dds * 1e3, t_png * 1e3))
 save_png(os.path.join(CACHE, g.files[-1]), 'ap.png')
 save_png(os.path.join(CACHE, g.files[0]), 'ap_fast.png')

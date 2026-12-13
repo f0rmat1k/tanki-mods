@@ -373,7 +373,7 @@ nc = g.spot.count_comp
 check(abs((nc.position[0] + nc.width / 1920.0) - (comp_c.position[0] + comp_c.width / 1920.0))
       < 0.01 and nc.position[1] - nc.height * 2.0 / 1080 > comp_c.position[1],
       'the count stands over the compass')
-check(comp_c.textureName.endswith('.dds'), 'the compass is a DDS')
+check(comp_c.textureName.endswith(hm.MAP_EXT[0]), 'the compass is a %s' % hm.MAP_EXT[0])
 save_png(os.path.join(CACHE, comp_c.textureName.split('/')[-1]), 'compass_ahead.png')
 check(hm.COMPASS_RGB in png_colours(os.path.join(CACHE, comp_c.textureName.split('/')[-1])),
       'the line is red')

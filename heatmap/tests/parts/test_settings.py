@@ -108,4 +108,13 @@ check(5.0 < stored < 2000.0 and abs(g.cost * 1e6 - stored) < 0.3 * stored,
 del ENTITIES[_crowd_a.id]
 del ENTITIES[_crowd_b.id]
 
+# 1.15-1.17 wrote "dds_maps": true into the file; since 1.18.0 the maps are PNG again
+battle_with(dds_maps=True)
+check(hm.MAP_EXT == ['.png'] and 'dds_maps' not in saved() and saved().get('maps_dds') is False,
+      'the old dds_maps is dropped from the file: the maps are PNG')
+battle_with(maps_dds=True)
+check(hm.MAP_EXT == ['.dds'], 'maps_dds: true: DDS as asked')
+battle_with(maps_dds=False)
+check(hm.MAP_EXT == ['.png'], 'and back')
+
 finish()

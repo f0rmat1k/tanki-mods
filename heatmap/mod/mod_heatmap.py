@@ -107,7 +107,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.17.0'
+__version__ = '1.18.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -172,9 +172,10 @@ DEFAULTS = {
     'spot_light_y': 150,      # ... and up from its bottom, on a screen 1080 lines high
     '_camo': {},              # concealment of your vehicles from the hangar: measured, not set
     'native': True,           # use the native helpers (needs the bridge OpenWG loads with XVM)
-    'dds_maps': True,         # the maps and the compass as uncompressed DDS, not PNG: the engine
-                              # loads them without decoding, and the antivirus does not hold up
-                              # every new picture (some 2 ms each); false: PNG as before 1.15.0
+    'maps_dds': False,        # the maps and the compass as uncompressed DDS, not PNG: the
+                              # antivirus does not hold up every new picture (some 2 ms each).
+                              # Off since 1.18.0: the game crashed loading the hangar after the
+                              # first battle with it on (1.17.0), and the engine took as long
     'debug': False,
 }
 
@@ -189,7 +190,8 @@ GRID_ASPECT = 0.75            # grid_h over grid_w
 # the quality presets of 0.2 - 0.5.1 as places on that scale
 OLD_QUALITY = {'low': 15, 'medium': 30, 'high': 50, 'ultra': 60, 'max': 75}
 # settings of earlier versions that are gone
-GONE_KEYS = ('smooth', 'refresh_period', 'balance', 'resolution', 'speed', 'spot_light')
+GONE_KEYS = ('smooth', 'refresh_period', 'balance', 'resolution', 'speed', 'spot_light',
+             'dds_maps')       # dds_maps: on by default in 1.15-1.17, now maps_dds, off
 TUNING_KEYS = ('grid_w', 'grid_h', 'min_cell_px', 'slice_ms', 'updates_per_sec')
 # (lowest, highest) a setting may be, whatever the file says
 TUNING_LIMITS = ((4, 512), (4, 512), (1.0, 64.0), (0.05, 50.0), (1.0, 30.0))
@@ -405,7 +407,7 @@ def _load_config(root):
             _save_config(root, cfg)
     except Exception:
         log('config error', traceback.format_exc())
-    MAP_EXT[0] = '.dds' if cfg.get('dds_maps', True) else '.png'
+    MAP_EXT[0] = '.dds' if cfg.get('maps_dds', False) else '.png'
     return cfg
 
 
@@ -538,8 +540,8 @@ def png_rgba(w, h, rows):
 
 
 PNG_ROWS = 16             # rows of a picture encoded between two looks at the clock
-# the pictures that change all the time (the maps, the compass): '.dds' or '.png' (dds_maps)
-MAP_EXT = ['.dds']
+# the pictures that change all the time (the maps, the compass): '.dds' or '.png' (maps_dds)
+MAP_EXT = ['.png']
 DDS_HEADER = '<4s7I44x8I5I'
 
 
