@@ -107,7 +107,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.16.0'
+__version__ = '1.17.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -1220,6 +1220,18 @@ def mark_png():
 def _pose(matrix):
     p = matrix.translation
     return p.x, p.y, p.z, matrix.yaw, matrix.pitch, matrix.roll
+
+
+def _affine(matrix):
+    """(origin xyz, X xyz, Y xyz, Z xyz) of a matrix: where it takes the point 0 and the unit
+    axes, for moving points in C as Matrix.applyPoint does."""
+    V3 = Math.Vector3
+    o = matrix.applyPoint(V3(0.0, 0.0, 0.0))
+    out = [o.x, o.y, o.z]
+    for axis in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)):
+        p = matrix.applyPoint(V3(*axis))
+        out += [p.x - o.x, p.y - o.y, p.z - o.z]
+    return tuple(out)
 
 
 
@@ -4195,6 +4207,7 @@ class Heatmap(object):
         self.pic_sig = None       # (w, h, rows) of the picture in the texture
         self.cur_box = None
         self.probes = CoverProbes()   # the open armor of the map on the screen, for cover
+        self.engine_times = None  # (calls, seconds) of the engine in the last C pass, by kind
         self.cover_drops = 0      # maps dropped because their target went behind cover
         self.palette = self._make_palette()
         self.use_game_rules = True
@@ -4980,7 +4993,64 @@ class Heatmap(object):
 
         # spiral order: cast from the center of the grid outward so the aiming area is
         # always fresh even when a fine pass is interrupted
-        order = _spiral_order(gw, gh)
+        # the cells in C when the native helpers are there: the same cells in the same order
+        # with the same results, and the engine callables passed afresh after every yield
+        fast = self.native.pass_module() if he_result is None else None
+        state = self.engine_times = None
+        if fast is not None:
+            try:
+                state = fast.pass_new(
+                    gw, gh, b''.join([bytes(row_of(j)) for j in xrange(gh)]), bytes(_GRAD_CAT),
+                    (cx, cy, cz, rx, ry, rz, ux, uy, uz, fx, fy, fz, tan_x, tan_y, left, top,
+                     cw, ch, t0, t1, gun_x, gun_y, gun_z),
+                    (int(cover), -1 if covered_code is None else covered_code, SCENE_FLAGS,
+                     COVER_GAP, PARALLAX_COS, TRACE_BACK, TRACE_FORWARD))
+            except Exception:
+                self.native.failed('pass_new', traceback.format_exc())
+        if state is not None:
+            shot_args = (mats, get_mat, full_pp, rules, lo, hi)
+            drift_t = None
+            while True:
+                try:
+                    if fast.pass_run(state, self.deadline - clock(), V3, collide, scene, space,
+                                     occluders, drift_t, shot_code, shot_args):
+                        break
+                except Exception:
+                    # it may be a bug of the C as well as the rules': Python casts this pass
+                    # again from the start, and raises what is the rules' fault as before
+                    self.native.failed('pass', traceback.format_exc())
+                    self.next_pass = 0.0
+                    return
+                work += clock() - slice_start
+                yield
+                try:
+                    app = target.appearance
+                    if app is None or app.collisions is None:
+                        return
+                    collide = app.collisions.collideAllWorld
+                except Exception:
+                    return
+                if cover:
+                    occluders = _occluders(target.id, view.pos, foot.center, foot.radius)
+                slice_start = clock()
+                frames += 1
+                now = Math.Matrix(target.matrix)
+                drift_t = None
+                if max(abs(p - q) for p, q in zip(_pose(now), base_pose)) > 1e-3:
+                    drift = Math.Matrix(base_inv)
+                    drift.postMultiply(now)
+                    drift_t = _affine(drift)
+            (codes, outside_cells, hit_cells, covered_cells, points, n_open,
+             cover_error, engine) = fast.pass_result(state, COVER_PROBES)
+            self.engine_times = engine
+            codes = bytearray(codes)
+            open_points = [base_inv.applyPoint(V3(*p)) for p in points]
+            if cover_error is not None:
+                self.cover_failed = True
+                log('cover test failed, the map shows through cover', repr(cover_error))
+            order = ()
+        else:
+            order = _spiral_order(gw, gh)
         n_cells = 0
 
         for idx in order:
@@ -5243,6 +5313,16 @@ class Heatmap(object):
                 % (kind, self.passes, target.typeDescriptor.type.name, gw, gh, outside_cells,
                    hit_cells, covered_cells, shell.kind, full_pp, work * 1000.0, frames, took,
                    self.cost * 1e6))
+            if self.engine_times is not None:
+                e = self.engine_times
+                log('  in C; the engine: %d camera rays %.1f ms (%.1f us each), %d cover rays '
+                    '%.1f ms (%.1f us), %d calls of vehicles on the cover line %.1f ms, %d shot '
+                    'rays from the gun %.1f ms (%.1f us), %d shell rules in Python %.1f ms; the '
+                    'rest of the pass %.1f ms'
+                    % (e[0], e[1] * 1e3, e[1] / max(e[0], 1) * 1e6, e[2], e[3] * 1e3,
+                       e[3] / max(e[2], 1) * 1e6, e[4], e[5] * 1e3, e[6], e[7] * 1e3,
+                       e[7] / max(e[6], 1) * 1e6, e[8], e[9] * 1e3,
+                       max(0.0, cast - e[1] - e[3] - e[5] - e[7] - e[9]) * 1e3))
             if self.passes == 1:
                 log(self._resolution_text())
 
@@ -5906,14 +5986,28 @@ class Native(object):
     extension linked to python27.dll then loads like anywhere else. The .pyd is written from
     the mod's package to mods/temp/heatmap/<hash>/ and loaded from there, once a game session,
     at the first battle; without the bridge the import fails and the mod goes on in Python.
-    Step 1 only measures: once the player's vehicle is in the world, probe() times its
-    collision call from C and from Python and logs it."""
+    probe() times the collision call from C and from Python once (1.14.0). Since 1.17.0 the
+    cells of the main map's passes are cast in C (Heatmap._pass); anything going wrong there
+    turns it off for the game session and the Python loop goes on."""
 
     def __init__(self, owner):
         self.owner = owner
         self.module = None
         self.tried = False
         self.probed = False
+        self.pass_failed = False
+
+    def pass_module(self):
+        """The module, when it can cast a pass: loaded, new enough, not turned off."""
+        m = self.module
+        if m is None or self.pass_failed or not self.owner.cfg.get('native', True):
+            return None
+        return m if hasattr(m, 'pass_new') else None
+
+    def failed(self, what, text):
+        """C went wrong: Python casts the passes from now on."""
+        self.pass_failed = True
+        log('native %s failed, the passes go on in Python' % what, text)
 
     def load(self):
         if self.tried:

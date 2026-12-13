@@ -40,7 +40,7 @@ if os.path.isfile(HOST_PYD):
     FILES[hm.NATIVE_PACKAGED] = open(HOST_PYD, 'rb').read()
     n = fresh()
     module = n.load()
-    check(module is not None and module.version() == 1, 'the helpers load (built for this Python)')
+    check(module is not None and module.version() == 2, 'the helpers load (built for this Python)')
     written = [os.path.join(d, f) for d, _, fs in os.walk(os.path.join(ROOT, 'mods', 'temp', 'heatmap'))
                for f in fs if f == 'heatmap_native.pyd']
     check(len([w for w in written if open(w, 'rb').read() == FILES[hm.NATIVE_PACKAGED]]) == 1,
