@@ -95,12 +95,38 @@ for native in (False, True):
 check(silhouettes[0][0] == silhouettes[1][0] == c and silhouettes[0][1] == silhouettes[1][1] < c_calls,
       'refining over the last silhouette: the same map, %d engine calls instead of %d (C as Python)'
       % (silhouettes[1][1], c_calls))
-other = hm.Silhouette(enemy.id + 1, bytearray(4), bytearray(4), (2, 2, 0.0, 0.0, 0.1, 0.1),
-                      (0.0, 0.0, 1.0, 1.0))
-check(not other.fits(enemy.id, (0.0, 0.0, 1.0, 1.0)) and
-      not hm.Silhouette(enemy.id, bytearray(4), bytearray(4), (2, 2, 0.0, 0.0, 0.1, 0.1),
-                        (0.0, 0.0, 1.0, 1.0)).fits(enemy.id, (0.0, 0.0, 1.5, 1.0)),
-      'a silhouette stands only for its own target, its box about the same')
+scene = g._scene(STATE.player, enemy, hm.View(), hm.target_corners(enemy),
+                 hm.View().box(hm.target_corners(enemy)))
+anchor = (0.0, 0.0, 1.0, 1.0)
+mk = lambda tid, sc: hm.Silhouette(tid, bytearray(4), bytearray(4), (2, 2, 0.0, 0.0, 0.1, 0.1),
+                                   anchor, sc)
+turned = list(scene[3])
+turned[16:24] = [(p[0] + 0.5, p[1], p[2]) for p in scene[3][16:24]]
+turned = scene[:3] + (turned,) + scene[4:]
+moved = scene[:1] + ((scene[1][0] + 3.0, scene[1][1], scene[1][2]),) + scene[2:]
+fits = [mk(enemy.id + 1, scene).fits(enemy.id, anchor, scene)[0],
+        mk(enemy.id, scene).fits(enemy.id, (0.0, 0.0, 1.5, 1.0), scene)[0],
+        mk(enemy.id, scene).fits(enemy.id, anchor, moved)[0],
+        mk(enemy.id, scene).fits(enemy.id, anchor, turned),
+        mk(enemy.id, scene).fits(enemy.id, anchor, scene)]
+check(fits[:3] == [None, None, None] and fits[3][0] == (1,) and fits[4][0] == (1, 2),
+      'a silhouette stands only for its own target seen the same, its hull about the same; with '
+      'the turret turned only the hull is narrowed %r' % (fits,))
+
+# the turret turned since the coarse pass: only the hull narrowed, the map is still the same
+g.cost = 30e-6
+run_pass(False, level=0)
+sil = g.silhouette
+calls = enemy.appearance.collisions.calls
+real_fits = hm.Silhouette.fits
+hm.Silhouette.fits = lambda self, *a: ((1,), 'the hull; the turret turned')
+try:
+    hull_only, _, _ = run_pass(False, sil=sil)
+finally:
+    hm.Silhouette.fits = real_fits
+hull_calls = enemy.appearance.collisions.calls - calls
+check(hull_only == c and silhouettes[0][1] <= hull_calls <= c_calls,
+      'only the hull narrowed: the same map, %d engine calls' % hull_calls)
 
 # timing on this computer (the engine here is the Python mock: C saves the rest of the loop)
 hm_clock = time.clock
