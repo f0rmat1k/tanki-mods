@@ -67,6 +67,15 @@ def zip_entry(z, rel, data):
     z.writestr(info, data)
 
 
+def native():
+    """build/native/game/heatmap_native.pyd, built again when its source is newer."""
+    pyd = os.path.join(HERE, 'build', 'native', 'game', 'heatmap_native.pyd')
+    src = [os.path.join(HERE, 'native', n) for n in ('heatmap_native.c', 'build_native.py')]
+    if not os.path.isfile(pyd) or any(os.path.getmtime(s) > os.path.getmtime(pyd) for s in src):
+        subprocess.check_call([sys.executable, os.path.join(HERE, 'native', 'build_native.py')])
+    return pyd
+
+
 def build():
     version = mod_version()
     out_dir = os.path.join(HERE, 'build')
@@ -88,6 +97,9 @@ def build():
                 zip_entry(z, 'res/scripts/client/gui/mods/' + name + 'c', f.read())
         with open(font, 'rb') as f:
             zip_entry(z, 'res/mods/%s/font.bin' % MOD_ID, f.read())
+        # the native helpers, built against the bridge OpenWG loads (native/build_native.py)
+        with open(native(), 'rb') as f:
+            zip_entry(z, 'res/mods/%s/heatmap_native.pyd' % MOD_ID, f.read())
     print('built %s (%d bytes)' % (target, os.path.getsize(target)))
     return target
 

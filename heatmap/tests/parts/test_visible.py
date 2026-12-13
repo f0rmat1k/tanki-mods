@@ -28,6 +28,10 @@ check(len(g.secondaries) >= 2, 'secondaries created for visible enemies (%d)' % 
 check(g.comp is not None and g.comp.visible, 'primary overlay still present')
 sec_visible = sum(1 for ov in g.secondaries.values() if ov.comp is not None and ov.comp.visible)
 check(sec_visible >= 2, 'secondary overlays visible (%d)' % sec_visible)
+names = [name for ov in g.secondaries.values() for name in ov.files]
+check(len(names) == len(set(names)) and all(os.path.isfile(os.path.join(CACHE, name))
+                                           for name in names),
+      'each secondary owns different texture files')
 # secondary grids should use the reduced resolution
 for ov in g.secondaries.values():
     if ov.pic_sig is not None:
@@ -47,10 +51,16 @@ check(len(g.secondaries) == 0, 'secondaries removed when feature disabled')
 g.apply_settings({'show_all_visible': True})
 frames(1500)
 check(len(g.secondaries) >= 2, 'secondaries back after re-enabling')
+view = hm.View()
+check(not view.outside(enemy3.position) and not view.outside(Vector3(38., 1., 22.))
+      and view.outside(Vector3(200., 1., 22.)) and view.outside(Vector3(0., 1., -150.)),
+      'broad camera test rejects distant off-screen vehicles and keeps the edge')
 old_pos = enemy3.matrix.translation
 enemy3.matrix.translation = (100.0, 0.0, 0.0)
 frames(10)
 check(enemy3.id not in g.secondaries, 'off-screen enemy loses its overlay')
+check(os.path.isfile(os.path.join(CACHE, g.secondaries[enemy2.id].files[-1])),
+      'removing one overlay keeps the texture of the other')
 enemy3.matrix.translation = (old_pos.x, old_pos.y, old_pos.z)
 frames(600)
 check(enemy3.id in g.secondaries, 'enemy back on screen gets an overlay again')
@@ -62,5 +72,36 @@ del ENTITIES[enemy3.id]
 EVENTS.onAvatarReady()
 STATE.target = enemy
 frames(600)
+
+# Reproducible contention: only simulated ray time advances the clock. All three map
+# layers must progress while camera updates and texture uploads share a frame.
+for i, x in enumerate((-13., -6., 6., 13.)):
+    ENTITIES[20 + i] = Vehicle(20 + i, 2, (x, 0., 26.), 0.)
+WALL['x'] = -1.
+g.apply_settings(dict(quality=6, slice_ms=2.5, show_all_visible=True, xray='always', debug=True,
+                      best_point=True, own_front=False, threat_marks=False, clip_marks=False))
+RAY_COST[0] = g.cost = 15e-6
+time.clock = lambda: _clock_extra[0]
+samples, writes = [], []
+start_passes = g.passes
+for k in xrange(400):
+    for e in ENTITIES.values():
+        p = e.matrix.translation
+        e.matrix.translation = (p.x + (.02 if k % 80 < 40 else -.02), p.y, p.z)
+    start, serial = time.clock(), g.counter
+    frames(1, dt=.005)
+    samples.append((time.clock() - start) * 1000)
+    writes.append(g.counter - serial)
+time.clock = _mock_clock
+check(g.prof is not None and not g.errors, 'profiling works when several layers are active')
+check(0 < max(samples) < 3.0, 'shared 2.5 ms budget plus one ray batch: peak %.3f ms'
+      % max(samples))
+check(max(writes) == 1, 'no more than one map texture written per frame')
+check(g.passes > start_passes and len(g.secondaries) == 4 and len(g.xrays) == 2
+      and all(ov.last_key is not None for ov in g.secondaries.values())
+      and all(ov.pic is not None for ov in g.xrays.values()),
+      'moving primary, secondaries and both silhouettes make progress')
+check(len(set(ov.comp.textureName for ov in g.xrays.values())) == 2,
+      'each silhouette owns its texture')
 
 finish()

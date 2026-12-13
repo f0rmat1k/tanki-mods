@@ -237,7 +237,7 @@ frames(30)
 check(arrow() is None, 'facing it again: no arrow')
 
 
-# ---- lines from the arrow to the enemies it points to ----
+# ---- lines remain with or without the turn arrow ----
 def lines():
     """(x, top, w, h) in pixels of the lines on the screen."""
     out = []
@@ -248,7 +248,34 @@ def lines():
     return out
 
 
-check(not lines() and not g.spot.lines_on, 'no arrow: no lines')
+check(lines() and g.spot.lines_on and arrow() is None, 'in the central area: lines without arrow')
+STATE.cam = look_at((0.0, 6.0, -12.0), (0.0, 1.5, 250.0))
+frames(5)
+ls = lines()
+check(len(ls) == 1 and abs(ls[0][0] + ls[0][2] * 0.5 - 960) < 1 and
+      abs(ls[0][1] - 540) < 1 and abs(ls[0][1] + ls[0][3] - g.spot.count_top[1]) < 3,
+      'exactly on the crosshair: one vertical line to the top of the number')
+other = Vehicle(73, 2, (-30.0, 0.0, 250.0), 0.0)
+other.typeDescriptor.turret = Obj(circularVisionRadius=400.0)
+ENTITIES[other.id] = other
+spotter.matrix.translation = (30.0, 0.0, 250.0)
+settle()
+ls = lines()
+check(in_line() == 2 and arrow() is None and len(ls) == 3 and
+      min(ls[1][0], ls[2][0]) < 960 < max(ls[1][0], ls[2][0]),
+      'targets either side of the crosshair: two stems and one shared horizontal line')
+ENTITIES[behind.id] = behind
+settle()
+check(in_line() == 3 and arrow() is None and lines()[0][0] + lines()[0][2] >= 1920
+      and all('hm_line_2_' in c.textureName for c in g.spot.line_comps if c.visible),
+      'a third target behind the camera: red lines including one to the edge')
+del ENTITIES[other.id], ENTITIES[behind.id]
+spotter.matrix.translation = (0.0, 0.0, 250.0)
+WALL['x'] = 5.0
+settle()
+check(not lines() and not g.spot.lines_on, 'no clear line of fire: no lines')
+WALL['x'] = None
+settle()
 STATE.cam = look_at((0.0, 6.0, -12.0), (-200.0, 1.5, 22.0))     # the enemy off the screen, right
 frames(10)
 ls = lines()
@@ -273,7 +300,7 @@ check(g._frame() == 0.0, 'while the lines are on the screen the mod looks every 
 g.apply_settings({'fire_area': 1600})
 STATE.cam = look_at((0.0, 6.0, -12.0), (0.0, 1.5, 22.0))
 frames(30)
-check(not lines() and not g.spot.lines_on, 'facing it: the lines are gone')
+check(lines() and g.spot.lines_on and arrow() is None, 'facing it: the line stays, arrow goes')
 eye_view = hm.View()
 check(hm.turn_side(eye_view, [(5.0, 1.0, -100.0), (-30.0, 1.0, 0.0)], 0.8) == 'left'
       and hm.turn_side(eye_view, [(5.0, 1.0, -100.0)], 0.8) == 'right'
@@ -331,7 +358,8 @@ check(g.spot.found and all(f[0] == 0 for f in g.spot.found.values()),
       'and nothing of the light is worked out')
 g.apply_settings({'fire_count': False})
 frames(30)
-check(not g.spot.comp.visible and not g.spot.count_comp.visible and not g.spot.found,
+check(not g.spot.comp.visible and not g.spot.count_comp.visible and not g.spot.found
+      and not lines() and not g.spot.lines_on,
       'both off: nothing shown, no looks')
 g.apply_settings({'spot_light': True})
 frames(30)

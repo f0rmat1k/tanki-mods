@@ -398,4 +398,15 @@ check(best([r.replace('G', 'r') for r in FIELD], 3.0)[:2] in ((15, 4), (16, 4)),
 check(best(['....', '.rr.', '....'], 3.0) is None, 'nothing to pierce: no mark')
 check(best(['G'], 5.0) == (0, 0, False), 'a grid of one cell')
 
+# Sliding square sums must match the clipped box at every edge, even for wide kernels.
+for w, h, radius in ((9, 6, 2), (1, 5, 1), (12, 3, 5), (5, 1, 25)):
+    src = [[(i * 3 + j * 7) % 11 for i in xrange(w)] for j in xrange(h)]
+    expected = [[sum(sum(row[max(0, i-radius):i+radius+1])
+                     for row in src[max(0, j-radius):j+radius+1])
+                 for i in xrange(w)] for j in xrange(h)]
+    steps = sum(1 for _ in hm._blur_steps(src, radius))
+    check(src == expected and steps >= h, 'sliced blur %dx%d radius %d' % (w, h, radius))
+check(best(['G' * 151] * 113, 7.0) == (75, 56, False),
+      'large uniform grid: the middle of the plateau wins')
+
 finish()

@@ -29,9 +29,8 @@ every pass and kept between battles in the settings file.
 
 One slider: `quality` (1 speed to 10 quality) controls both the grid detail and the update
 rate together. quality_params() maps it to resolution_grid() and speed_rate() values.
-How much of a frame the passes may take is not asked: they may make a frame twice as long as
-it is without them, as measured on the frames between passes and kept between battles, but not
-bring the game below 45 frames a second (Heatmap._slice).
+The main map, secondary maps and silhouettes share one time budget, measured from the
+frames between passes and kept between battles (Heatmap._slice).
 For fine tuning a number in grid_w, grid_h, min_cell_px, updates_per_sec or slice_ms of the
 settings file replaces what the slider gives; null takes it from the slider. The file is read
 again at the start of every battle.
@@ -108,7 +107,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.12.0'
+__version__ = '1.14.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -172,6 +171,7 @@ DEFAULTS = {
     'spot_light_x': 0,        # where the light is: pixels right of the middle of the screen ...
     'spot_light_y': 150,      # ... and up from its bottom, on a screen 1080 lines high
     '_camo': {},              # concealment of your vehicles from the hangar: measured, not set
+    'native': True,           # use the native helpers (needs the bridge OpenWG loads with XVM)
     'debug': False,
 }
 
@@ -195,6 +195,7 @@ FRAME_STRETCH = 1.3           # the passes may make a frame this many times long
 MIN_FPS = 45.0                # ... but not bring the game below this many frames a second ...
 MAX_SLICE = 0.010             # ... nor take more than this, seconds;
 MIN_SLICE = 0.0015            # this much they may always take
+PRIMARY_SHARE = 0.60          # leave room for other maps while their jobs are running
 DEFAULT_IDLE_FRAME = 0.010    # seconds between frames without the mod, until it is measured
 IDLE_WORK = 0.0005            # a frame in which the mod took less than this counts as without it
 
@@ -743,6 +744,19 @@ class View(object):
         self.tan_x = self.tan_y * BigWorld.getAspectRatio()
         self.near = proj.nearPlane
 
+    def outside(self, position):
+        """Conservative frustum reject before asking the engine for all part boxes.
+        target_corners discards anything beyond MAX_PART_REACH from the vehicle origin."""
+        x, y, z = position.x - self.pos[0], position.y - self.pos[1], position.z - self.pos[2]
+        fx, fy, fz = self.fwd
+        far = x * fx + y * fy + z * fz + MAX_PART_REACH
+        if far <= self.near:
+            return True
+        rx, ry, rz = self.right
+        ux, uy, uz = self.up
+        return (abs(x * rx + y * ry + z * rz) > far * self.tan_x + MAX_PART_REACH or
+                abs(x * ux + y * uy + z * uz) > far * self.tan_y + MAX_PART_REACH)
+
     def box(self, points):
         """(x0, y0, x1, y1) in clip coordinates around world points, None if one is behind."""
         cx, cy, cz = self.pos
@@ -1041,15 +1055,28 @@ for _c in xrange(256):
         _GRAD_CAT[_c] = _c
 
 
-def _sum_rows(rows, h):
-    """Every row summed with its h neighbours above and below (fewer at the edges). The work
-    is done by map() over whole rows, so a big grid takes milliseconds."""
-    n = len(rows)
-    prefix = [[0] * len(rows[0])]
-    for row in rows:
-        prefix.append(map(operator.add, prefix[-1], row))
-    return [map(operator.sub, prefix[min(n, j + h + 1)], prefix[max(0, j - h)])
-            for j in xrange(n)]
+def _blur_steps(rows, h):
+    """In-place square box sums. Keep the vertical sum and only the rows still due to
+    leave it. No full-grid transposes, and even a wide blur can pause between rows."""
+    width = len(rows[0])
+    column = [0] * width
+    pending = {}
+    for j in xrange(-h, len(rows)):
+        if j > h:
+            column = map(operator.sub, column, pending.pop(j - h - 1))
+        if j + h < len(rows):
+            column = map(operator.add, column, rows[j + h])
+        if j >= 0:
+            pending[j] = rows[j]
+            prefix = [0] * (h + 1)
+            total = 0
+            append = prefix.append
+            for value in column:
+                total += value
+                append(total)
+            prefix.extend([total] * h)
+            rows[j] = map(operator.sub, prefix[2 * h + 1:], prefix[:width])
+        yield
 
 
 def find_best(codes, gw, gh, radius, keep, out):
@@ -1068,41 +1095,66 @@ def find_best(codes, gw, gh, radius, keep, out):
     """
     data = bytes(codes)
     weights = bytearray(data.translate(_WEIGHTS))
-    if not any(weights):
+    if not (chr(2) in weights or chr(1) in weights):
         out.append(None)
         return
     allowed = bytearray(data.translate(_IS_PEN if chr(PEN) in data else _IS_MARGINAL))
-    rows = [list(weights[j * gw:(j + 1) * gw]) for j in xrange(gh)]
-    across, down = map(sum, zip(*rows)), map(sum, rows)
+    rows, down = [], []
+    across = [0] * gw
+    for j in xrange(gh):
+        row = weights[j * gw:(j + 1) * gw]
+        rows.append(row)
+        down.append(sum(row))
+        across = map(operator.add, across, row)
+        yield
     total = float(sum(down))
     mid_i = sum(i * v for i, v in enumerate(across)) / total
     mid_j = sum(j * v for j, v in enumerate(down)) / total
     h = min(MAX_BLUR, max(1, int(round(radius / 3.0))))
     for _ in xrange(3):
-        rows = _sum_rows(rows, h)
+        for _ in _blur_steps(rows, h):
+            yield
+    peaks = []
+    for j, row in enumerate(rows):
+        peaks.append(max(map(operator.mul, row, allowed[j * gw:(j + 1) * gw])))
         yield
-        rows = zip(*_sum_rows(zip(*rows), h))
-        yield
-    score = [map(operator.mul, row, allowed[j * gw:(j + 1) * gw]) for j, row in enumerate(rows)]
-    best = max(map(max, score))
+    best = max(peaks)
     if keep is not None:
         i, j = keep
-        if 0 <= i < gw and 0 <= j < gh and score[j][i] >= MARK_KEEP * best:
+        if (0 <= i < gw and 0 <= j < gh and allowed[j * gw + i]
+                and rows[j][i] >= MARK_KEEP * best):
+            while rows:
+                rows.pop()
+                yield
             out.append((i, j, True))
             return
     floor = best * MARK_PLATEAU
-    places = [(j, i) for j, row in enumerate(score) if max(row) >= floor
-              for i, v in enumerate(row) if v >= floor]
-    if len(places) > 1:
+    # Keep one byte per candidate, not a tuple per cell on a broad plateau.
+    candidates = {}
+    count = 0
+    for j, peak in enumerate(peaks):
+        if peak >= floor:
+            offset = j * gw
+            mask = bytearray(v >= floor and allowed[offset + i] for i, v in enumerate(rows[j]))
+            candidates[j] = mask
+            count += sum(mask)
         yield
-        wide = _sum_rows(rows, 2 * h + 1)
+    if count > 1:
+        for _ in _blur_steps(rows, 2 * h + 1):
+            yield
+    top = None
+    for j in xrange(gh):
+        row = rows[j]
+        if j in candidates:
+            dy2 = (j - mid_j) ** 2
+            for i, ok in enumerate(candidates[j]):
+                if ok:
+                    rank = (row[i], -dy2 - (i - mid_i) ** 2)
+                    if top is None or rank > top:
+                        top, choice = rank, (i, j, False)
+        rows[j] = None   # release large lists over several frames too
         yield
-        wide = zip(*_sum_rows(zip(*wide), 2 * h + 1))
-        j, i = max(places, key=lambda p: (wide[p[0]][p[1]],
-                                          -(p[0] - mid_j) ** 2 - (p[1] - mid_i) ** 2))
-    else:
-        j, i = places[0]
-    out.append((i, j, False))
+    out.append(choice)
 
 
 def mark_png():
@@ -1704,29 +1756,9 @@ class SecondaryOverlay(object):
         self.next_pass = 0.0
         self.pass_start = 0.0
         self.deadline = 0.0
-        self.counter = 0
         self.files = []
 
     # ---- files and picture ----
-
-    def _write_png(self, png):
-        owner = self.owner
-        self.counter += 1
-        name = 'hm_s%d_%d.png' % (os.getpid(), self.counter)
-        with open(os.path.join(owner.cache_dir, name), 'wb') as f:
-            f.write(png)
-        self.files.append(name)
-        while len(self.files) > 3:
-            try:
-                os.remove(os.path.join(owner.cache_dir, self.files.pop(0)))
-            except OSError:
-                pass
-        tex = '%s/%s' % (owner.cache_vfs, name)
-        try:
-            ResMgr.purge(tex)
-        except Exception:
-            pass
-        return tex
 
     def _component(self, tex):
         c = self.comp
@@ -1757,7 +1789,7 @@ class SecondaryOverlay(object):
         if sig != self.pic_sig or self.comp is None:
             if png is None:
                 png = _png_from_codes(codes, gw, gh, self.owner.palette)
-            self._component(self._write_png(png))
+            self.owner._display_map(self, 's', png, 3)
             self.pic_sig = sig
         self.pic = (target.id, rect, box)
         self._place(self.cur_box or box)
@@ -1897,6 +1929,7 @@ class SecondaryOverlay(object):
         base_inv.invert()
         drift = None
 
+        rays = 0
         for j in xrange(gh):
             ny = (top - (j + 0.5) * ch) * tan_y
             ax, ay, az = fx + ux * ny, fy + uy * ny, fz + uz * ny
@@ -1974,7 +2007,9 @@ class SecondaryOverlay(object):
                         if hidden:
                             code |= covered_code
                     codes[row + i] = code
-                if not (row + i) & 7 and clock() > self.deadline:
+                # Count actual rays: the footprint can skip every eighth grid index.
+                rays += 1
+                if not rays & 7 and clock() >= self.deadline:
                     yield
                     # the target may have been destroyed while yielded
                     try:
@@ -2021,7 +2056,6 @@ class XrayOverlay(object):
         self.comp = None
         self.pic = None           # (entity_id, (left, top, w, h) clip, box)
         self.pic_sig = None
-        self.counter = 0
         self.files = []
         self.next_pass = 0.0
         self.job = None           # generator of the silhouette being cast
@@ -2029,25 +2063,6 @@ class XrayOverlay(object):
         self.cur_box = None       # the target's box this frame
 
     # ---- files and picture ----
-
-    def _write_png(self, png):
-        owner = self.owner
-        self.counter += 1
-        name = 'hm_xr%d_%d.png' % (os.getpid(), self.counter)
-        with open(os.path.join(owner.cache_dir, name), 'wb') as f:
-            f.write(png)
-        self.files.append(name)
-        while len(self.files) > 2:
-            try:
-                os.remove(os.path.join(owner.cache_dir, self.files.pop(0)))
-            except OSError:
-                pass
-        tex = '%s/%s' % (owner.cache_vfs, name)
-        try:
-            ResMgr.purge(tex)
-        except Exception:
-            pass
-        return tex
 
     def _component(self, tex):
         c = self.comp
@@ -2162,7 +2177,7 @@ class XrayOverlay(object):
 
         sig = (gw, gh, rows)
         if sig != self.pic_sig or self.comp is None:
-            self._component(self._write_png(png_rgba(gw, gh, rows)))
+            self.owner._display_map(self, 'xr', png_rgba(gw, gh, rows), 2)
             self.pic_sig = sig
         rect = (left, top, gw * cw, gh * ch)
         self.pic = (target.id, rect, box)
@@ -3288,7 +3303,7 @@ def count_rgb(count):
 
 
 ARROW_GAP = 16            # pixels between the count and the arrow beside it
-LINE_WIDTH = 3            # pixels: the lines from the arrow to the enemies it points to
+LINE_WIDTH = 3            # pixels: lines from the counter to enemies in the line of fire
 COUNT_TICK = 0.05         # seconds between looks at most while the count is on: its arrow
                           # follows the camera
 
@@ -3635,7 +3650,8 @@ class SpotLight(object):
         self.arrow_comp = None    # beside it: the side the nearest of them is to turn to
         self.compass_comp = None  # under it: who aims at the player
         self.compass_files = []   # its pictures written, the newest last
-        self.line_comps = []      # the lines from the arrow to the enemies, kept for reuse
+        self.line_comps = []      # lines to the enemies, kept for reuse
+        self.count_top = None     # (x, y) above the digits, even when the arrow is hidden
         self.arrow_tip = None     # (x, y) in pixels of the arrow's point while it is shown
         self.lines_on = False     # lines on the screen now: they are moved every frame
         self.arrow_tex = {}       # (side, colour) -> (texture, w, h)
@@ -3764,9 +3780,9 @@ class SpotLight(object):
             self._work(player, me, enemies, now, budget, light, count)
         levels = [f[0] for f in self.found.values()]
         hits = [eid for eid, f in self.found.items() if f[4]]
-        side = None
+        side, targets = None, []
         if count and hits:
-            # none of them near the crosshair: which way to turn to the nearest of them
+            # fire_area controls the turn arrow only. Lines also follow nearby targets.
             sw, sh = GUI.screenResolution()[:2]
             half = self._setting('fire_area', 0.0, 100000.0) * 0.5 * sh / 1080.0 / (sw * 0.5)
             points = []
@@ -3777,54 +3793,49 @@ class SpotLight(object):
                 except Exception:
                     continue
             if points:
-                side = turn_side(View(), points, half)
+                view = View()
+                side = turn_side(view, points, half)
+                for point in points:
+                    at = view.point(point)
+                    if at is None or not (-1.0 <= at[0] <= 1.0 and -1.0 <= at[1] <= 1.0):
+                        # Off screen: extend to the corresponding edge, no vertical stem.
+                        at = (1.0 if bearing(view, point) >= 0.0 else -1.0, None)
+                    targets.append(at)
         aims = self._aims(me, enemies) if compass and me is not None else ()
         self._show(max(levels) if levels else None, len(hits), light, count, side, compass, aims)
-        targets = []
-        if side is not None:
-            view = View()
-            for eid in hits:
-                try:
-                    p = enemies[eid].position
-                    point = (p.x, p.y + 1.5, p.z)
-                except Exception:
-                    continue
-                if (bearing(view, point) >= 0.0) == (side == 'right'):
-                    targets.append(view.point(point))
         self._show_lines(side, targets, len(hits))
 
     def _show_lines(self, side, targets, count):
-        """From the arrow's point a line to its side, as far as the farthest of `targets` (clip
-        points of the enemies in the line of fire that way; None or off the screen: to its
-        edge), and from it a line up (or down) to each of them on the screen; in the count's
-        colour."""
+        """Join targets to the arrow on its side, otherwise just above the counter.
+        A single horizontal segment per group keeps the number legible."""
         segments = []
-        a = self.arrow_comp
-        if side is not None and self.arrow_tip is not None and a is not None and a.visible:
+        if targets:
             sw, sh = GUI.screenResolution()[:2]
             lw = max(2.0, round(LINE_WIDTH * sh / 1080.0))
-            tip_x, y = self.arrow_tip
-            seen, edge = [], False
-            for at in targets:
-                if at is None or not -1.0 <= at[0] <= 1.0 or not -1.0 <= at[1] <= 1.0:
-                    edge = True
+            direct, arrow = [], []
+            for px, py in targets:
+                x = (px + 1.0) * 0.5 * sw
+                ty = None if py is None else (1.0 - py) * 0.5 * sh
+                use_arrow = (side == 'right' and x >= self.arrow_tip[0] or
+                             side == 'left' and x <= self.arrow_tip[0])
+                (arrow if use_arrow else direct).append((x, ty))
+            for origin, group in ((self.count_top, direct), (self.arrow_tip, arrow)):
+                if not group:
                     continue
-                seen.append(((at[0] + 1.0) * 0.5 * sw, (1.0 - at[1]) * 0.5 * sh))
-            if side == 'left':
-                end = 0.0 if edge or not seen else min(x for x, _ in seen)
-            else:
-                end = sw if edge or not seen else max(x for x, _ in seen)
-            x0, x1 = min(tip_x, end), max(tip_x, end)
-            segments.append((x0, y - lw * 0.5, x1 - x0 + lw * 0.5, lw))
-            for x, ty in seen:
-                segments.append((x - lw * 0.5, min(y, ty), lw, abs(y - ty) + lw * 0.5))
+                ox, y = origin
+                xs = [ox] + [x for x, _ in group]
+                x0, x1 = min(xs), max(xs)
+                if x1 > x0:
+                    segments.append((x0, y - lw * 0.5, x1 - x0 + lw * 0.5, lw))
+                for x, ty in group:
+                    if ty is not None:
+                        segments.append((x - lw * 0.5, min(y, ty), lw, abs(y - ty) + lw * 0.5))
         if segments:
             rgb = count_rgb(count)
             tex = self._picture(self.count_tex, ('line', rgb),
                                 'hm_line_%d_%d.png' % (COUNT_RGB.index(rgb), os.getpid()),
                                 lambda: (png_rgba(4, 4, [struct.pack('4B', *(rgb + (230,))) * 4] * 4),
                                          4, 4))[0]
-            sw, sh = GUI.screenResolution()[:2]
             while len(self.line_comps) < len(segments):
                 self.line_comps.append(ThreatMarks._new_comp(tex))
             for c, (x, top, w, h) in zip(self.line_comps, segments):
@@ -4080,6 +4091,7 @@ class SpotLight(object):
         n.position = ((middle - cw * 0.5) / sw * 2.0 - 1.0, 1.0 - (bottom - ch) / sh * 2.0,
                       LIGHT_Z)
         n.visible = True
+        self.count_top = (middle, bottom - ch - max(2.0, 4.0 * k))
         a = self.arrow_comp
         if side is None:
             if a is not None:
@@ -4165,6 +4177,13 @@ class Heatmap(object):
         self._sec_robin = 0       # round-robin index for time-slicing among secondaries
         self.xrays = {}           # entity id -> XrayOverlay (enemies behind walls)
         self._xray_robin = 0
+        self._xray_side_first = False
+        self._xray_first = False
+        self._background_busy = False
+        self._map_written = False
+        self._texture_peak = 0.0
+        self._map_advanced = False
+        self._background_wait = 0
         self.frame_no = 0
         self._primary_seen = None   # (id, corners, box, view) of the target this frame
         self._scan = {}             # targets on the screen, found once a frame (_on_screen)
@@ -4177,6 +4196,7 @@ class Heatmap(object):
         self.battle_start = 0.0
         self.drums = {}             # enemy id -> Drum (None: no clip) for the battle
         self.spot = SpotLight(self)
+        self.native = Native(self)
         log('v%s loaded; cache=%s' % (__version__, self.cache_dir))
 
     # ---- files ----
@@ -4208,16 +4228,21 @@ class Heatmap(object):
                 except OSError:
                     pass
 
-    def _write_png(self, png):
+    def _display_map(self, overlay, prefix, png, keep):
+        """One sequence for all overlays: two vehicles must never overwrite or delete
+        each other's textures. Avoid stacking multiple texture loads in a single frame."""
+        self._map_written = True
+        started = time.clock()
+        files = overlay.files
         self.counter += 1
-        name = 'hm_%d_%d.png' % (os.getpid(), self.counter)
+        name = 'hm_%s%d_%d.png' % (prefix, os.getpid(), self.counter)
         with open(os.path.join(self.cache_dir, name), 'wb') as f:
             f.write(png)
-        self.files.append(name)
+        files.append(name)
         # the texture before the current one may still be loading: remove the ones before it
-        while len(self.files) > 3:
+        while len(files) > keep:
             try:
-                os.remove(os.path.join(self.cache_dir, self.files.pop(0)))
+                os.remove(os.path.join(self.cache_dir, files.pop(0)))
             except OSError:
                 pass
         tex = '%s/%s' % (self.cache_vfs, name)
@@ -4225,7 +4250,8 @@ class Heatmap(object):
             ResMgr.purge(tex)
         except Exception:
             pass
-        return tex
+        overlay._component(tex)
+        self._texture_peak = max(self._texture_peak, time.clock() - started)
 
     # ---- picture ----
 
@@ -4311,7 +4337,7 @@ class Heatmap(object):
         if sig != self.pic_sig or self.comp is None:
             if png is None:
                 png = _png_from_codes(codes, gw, gh, self.palette)
-            self._component(self._write_png(png))
+            self._display_map(self, '', png, 3)
             self.pic_sig = sig
         self.pic = (target.id, rect, box, mark)
         self._place(self.cur_box or box)
@@ -4464,37 +4490,46 @@ class Heatmap(object):
                 ov._place(box)
             else:
                 ov._hide()
-        # the silhouette nearest the crosshair is cast finely and worked on every frame; the
-        # others coarsely, one a frame in turn
+        # Alternate first choice so a long fine silhouette cannot starve the coarse ones.
         focus, best = None, None
         for tid, item in hidden.items():
             off = self._off_crosshair(item[2])
             if best is None or off < best:
                 focus, best = tid, off
-        share = self._slice() * XRAY_SLICE_SHARE
-        if focus is not None:
-            self._xray_step(self.xrays[focus], hidden[focus], now, XRAY_FOCUS_CELLS, share)
         others = sorted(t for t in self.xrays if t != focus and t in hidden)
+        jobs = [(focus, XRAY_FOCUS_CELLS)]
         if others:
             tid = others[self._xray_robin % len(others)]
-            self._xray_robin += 1
-            self._xray_step(self.xrays[tid], hidden[tid], now, XRAY_GW * XRAY_GH, share)
+            jobs.append((tid, XRAY_GW * XRAY_GH))
+            if self._xray_side_first:
+                jobs.reverse()
+        for tid, budget in jobs:
+            deadline = self._map_deadline(XRAY_SLICE_SHARE)
+            if deadline is None:
+                break
+            if tid != focus:
+                self._xray_robin += 1
+            if self._xray_step(self.xrays[tid], hidden[tid], now, budget, deadline):
+                self._xray_side_first = tid == focus
         return True
 
-    def _xray_step(self, ov, item, now, budget, share):
-        """Start a silhouette when it is due, and work on it for `share` seconds."""
+    def _xray_step(self, ov, item, now, budget, deadline):
+        """Start a silhouette when it is due, then advance it up to the shared deadline."""
         entity, corners, box, view = item
         if ov.job is None and now >= ov.next_pass:
             ov.next_pass = now + 1.0 / XRAY_RATE
             ov.start(entity, budget, box, corners, view, self.res[3])
         if ov.job is not None:
-            ov.deadline = time.clock() + share
+            self._map_advanced = True
+            ov.deadline = deadline
             try:
                 next(ov.job)
             except StopIteration:
                 ov.job = None
             except Exception:
                 ov.job = None
+            return True
+        return False
 
     # ---- target ----
 
@@ -4597,6 +4632,8 @@ class Heatmap(object):
                     continue
                 if view is None:
                     view = View()
+                if view.outside(entity.position):
+                    continue
                 box = self._rough_box(entity, view, now)
                 if box is None or box[2] < -1.0 or box[0] > 1.0 or box[3] < -1.0 or box[1] > 1.0:
                     continue
@@ -4604,7 +4641,8 @@ class Heatmap(object):
             except Exception:
                 continue   # a vehicle that is just leaving the world
         for eid in list(self._rough):
-            if eid not in seen:
+            # Keep live off-screen boxes too: rebuilding them every frame defeats the cache.
+            if BigWorld.entities.get(eid) is None:
                 del self._rough[eid]
         best, best_off = None, None
         for eid, (entity, box) in seen.items():
@@ -4686,6 +4724,8 @@ class Heatmap(object):
         # frame without the mod if that is longer
         frame = max(self.idle_dt, self._base() + most)
         work = most / frame / self.res[5] * FAST_FILL
+        if self._background_busy:
+            work *= PRIMARY_SHARE
         return max(MIN_FAST_CELLS, work / self.cost)
 
     @staticmethod
@@ -5143,14 +5183,27 @@ class Heatmap(object):
 
     # ---- frames ----
 
+    def _map_deadline(self, share):
+        """Time left for a background job, including setup. Always place existing overlays
+        even when no ray work fits. After two missed frames allow one batch to make progress."""
+        if self._map_written:
+            return None
+        start = time.clock()
+        if start >= self._maps_end and (self._map_advanced or self._background_wait < 2):
+            return None
+        return min(self._maps_end, start + self._map_budget * share)
+
     def _frame(self):
         """One frame of work; returns the delay to the next one."""
         cfg = self.cfg
         player = BigWorld.player()
+        if not self.native.probed and self.native.module is not None:
+            self.native.probe(player)
         # all the work of a frame shares one budget: the heatmap first, as before; the marks
         # and the light get what it left, and a little at least (_left)
         frame_start = time.clock()
-        frame_end = frame_start + self._slice()
+        self._map_budget = self._slice()
+        frame_end = frame_start + self._map_budget
         # the own-tank map of the countdown first, as before the marks and the light get what
         # it leaves (_left); it is inactive outside the countdown and costs nothing there
         front_active = self.front.frame(player, BigWorld.time(), self._front_slice())
@@ -5195,6 +5248,12 @@ class Heatmap(object):
         self.last_frame = now
         self.frame_no += 1
         self._primary_seen = None
+        self._map_written = self._map_advanced = False
+        reserve = (THREAT_FLOOR if threats else 0.0) + (SPOT_FLOOR if light or count else 0.0)
+        self._maps_end = frame_end - min(reserve, self._map_budget * 0.25)
+        self._background_busy = any(ov.job is not None or now >= ov.next_pass
+                                    for pool in (self.secondaries, self.xrays)
+                                    for ov in pool.itervalues())
         target = self._pick_target(player, now)
         if target is not None:
             scanned = self._scan.get(target.id) if self._scan_no == self.frame_no else None
@@ -5260,8 +5319,10 @@ class Heatmap(object):
                         self.next_pass = now + 1.0 / self.res[5]
                         self.pass_start = now
                         self._start_pass(player, target, view, corners, box, scene, level)
-                if self.job is not None:
-                    self.deadline = time.clock() + self._slice()
+                if self.job is not None and self._background_wait < 2:
+                    self.deadline = self._maps_end
+                    if self._background_busy:
+                        self.deadline = min(self.deadline, frame_start + self._map_budget * PRIMARY_SHARE)
                     try:
                         next(self.job)
                     except StopIteration:
@@ -5274,18 +5335,24 @@ class Heatmap(object):
                         log('pass failed with the game rules, using their port',
                             traceback.format_exc())
         t_heat = time.clock()
-        # secondary overlays for all visible enemies
-        sec_active = False
-        if cfg.get('show_all_visible'):
-            sec_active = self._frame_secondaries(player, now)
-        elif self.secondaries:
+        # The two background layers take turns going first. Both still track the camera.
+        secondary, xray = cfg.get('show_all_visible'), self._xray_active()
+        if not secondary and self.secondaries:
             self._drop_secondaries()
-        # xray: silhouettes of enemies behind walls
-        xray_active = False
-        if self._xray_active():
-            xray_active = self._frame_xrays(player, now)
-        elif self.xrays:
+        if not xray and self.xrays:
             self._drop_xrays()
+        if self._xray_first:
+            xray_active = xray and self._frame_xrays(player, now)
+            sec_active = secondary and self._frame_secondaries(player, now)
+        else:
+            sec_active = secondary and self._frame_secondaries(player, now)
+            xray_active = xray and self._frame_xrays(player, now)
+        if self._map_advanced:
+            self._xray_first = not self._xray_first
+        if self._background_busy and not self._map_advanced and self._background_wait < 2:
+            self._background_wait += 1
+        else:
+            self._background_wait = 0
         t_maps = time.clock()
         # "!" over the enemies that can penetrate the player, the shells in their drums
         threat_active = (threats or clips) and self.threats.frame(
@@ -5361,9 +5428,11 @@ class Heatmap(object):
             n = float(p[1])
             log('frames: %.0f a second with the mod at work; it took %.2f ms a frame (heatmap '
                 '%.2f, other maps %.2f, marks %.2f, light %.2f), %.2f ms at most (%.2f, %.2f, '
-                '%.2f, %.2f); budget %.2f ms'
+                '%.2f, %.2f); budget %.2f ms; peak texture update %.2f ms'
                 % ((n / (now - p[0]), sum(p[2]) / n * 1e3) + tuple(v / n * 1e3 for v in p[2])
-                   + (p[3] * 1e3,) + tuple(v * 1e3 for v in p[4]) + (self._slice() * 1e3,)))
+                   + (p[3] * 1e3,) + tuple(v * 1e3 for v in p[4])
+                   + (self._slice() * 1e3, self._texture_peak * 1e3)))
+            self._texture_peak = 0.0
             self.prof = [now, 0, [0.0] * 4, 0.0, [0.0] * 4]
 
     @staticmethod
@@ -5387,7 +5456,7 @@ class Heatmap(object):
         if self._scan_no == self.frame_no:
             return self._scan
         seen = self._primary_seen
-        view = None
+        view = seen[3] if seen is not None else None
         result = {}
         try:
             entities = BigWorld.entities.values()
@@ -5402,6 +5471,8 @@ class Heatmap(object):
                 else:
                     if view is None:
                         view = View()
+                    if view.outside(entity.position):
+                        continue
                     corners, v = target_corners(entity), view
                     box = view.box(corners)
                 if box is None or box[2] < -1.0 or box[0] > 1.0 or box[3] < -1.0 or box[1] > 1.0:
@@ -5451,6 +5522,9 @@ class Heatmap(object):
         tids = sorted(self.secondaries.keys())
         n = len(tids)
         for _ in xrange(n):
+            deadline = self._map_deadline(SECONDARY_SLICE_SHARE)
+            if deadline is None:
+                break
             idx = self._sec_robin % n
             self._sec_robin = (self._sec_robin + 1) % n
             tid = tids[idx]
@@ -5473,7 +5547,8 @@ class Heatmap(object):
                     ov.pass_start = now
                     ov.start_pass(player, entity, view, corners, box, scene, fine)
             if ov.job is not None:
-                ov.deadline = time.clock() + self._slice() * SECONDARY_SLICE_SHARE
+                self._map_advanced = True
+                ov.deadline = deadline
                 try:
                     next(ov.job)
                 except StopIteration:
@@ -5599,6 +5674,7 @@ class Heatmap(object):
             log('the picture folder was created in this session: the heatmap works after a restart')
         if self.cfg.get('spot_light'):
             self.spot.prepare(BigWorld.player())
+        self.native.load()
         self.tick_cb = BigWorld.callback(IDLE_PERIOD, self._tick)
 
     def _resolution_text(self):
@@ -5640,6 +5716,9 @@ class Heatmap(object):
         self.front.destroy()
         self.battle_start = 0.0
         self._rough.clear()
+        self._background_wait = 0
+        self._background_busy = False
+        self._texture_peak = 0.0
         self.prof = None
         self.drums = {}
         self.spot.destroy()
@@ -5684,6 +5763,102 @@ def _hook_keys():
         return orig(event)
 
     game.handleKeyEvent = handleKeyEvent
+
+
+# ---- native helpers ----
+
+NATIVE_PACKAGED = 'mods/heatmap/heatmap_native.pyd'   # in the mod's package
+NATIVE_PROBE_CALLS = 200      # engine calls the probe times, from C and from Python
+
+
+class Native(object):
+    """The native helpers (native/heatmap_native.c), when they load.
+
+    The Lesta client has no python27.dll; OpenWG (installed with XVM) loads a bridge that
+    finds the interpreter's functions in Tanki.exe and exports them under that name, and an
+    extension linked to python27.dll then loads like anywhere else. The .pyd is written from
+    the mod's package to mods/temp/heatmap/<hash>/ and loaded from there, once a game session,
+    at the first battle; without the bridge the import fails and the mod goes on in Python.
+    Step 1 only measures: once the player's vehicle is in the world, probe() times its
+    collision call from C and from Python and logs it."""
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.module = None
+        self.tried = False
+        self.probed = False
+
+    def load(self):
+        if self.tried:
+            return self.module
+        self.tried = True
+        if not self.owner.cfg.get('native', True):
+            log('native: off in the settings')
+            return None
+        try:
+            import hashlib
+            import imp
+            section = ResMgr.openSection(NATIVE_PACKAGED)
+            data = section.asBinary if section is not None else None
+            if not data:
+                log('native: no %s in the package' % NATIVE_PACKAGED)
+                return None
+            folder = os.path.join(self.owner.root, 'mods', 'temp', 'heatmap',
+                                  hashlib.sha256(data).hexdigest()[:16])
+            path = os.path.join(folder, 'heatmap_native.pyd')
+            if not os.path.isfile(path) or os.path.getsize(path) != len(data):
+                if not os.path.isdir(folder):
+                    os.makedirs(folder)
+                with open(path + '.tmp', 'wb') as f:
+                    f.write(data)
+                if os.path.isfile(path):
+                    os.remove(path)
+                os.rename(path + '.tmp', path)
+            self.module = imp.load_dynamic('heatmap_native', path)
+            log('native: version %d loaded from %s' % (self.module.version(), path))
+        except ImportError as e:
+            log('native: not loaded (%s): the bridge python27.dll comes with XVM (OpenWG); '
+                'the heatmap goes on in Python' % e)
+            self.module = None
+        except Exception:
+            log('native: failed to load', traceback.format_exc())
+            self.module = None
+        return self.module
+
+    def probe(self, player):
+        """Once: what an engine call costs from C and from Python, and float work in each."""
+        if self.probed or self.module is None:
+            return
+        me = BigWorld.entities.get(getattr(player, 'playerVehicleID', None))
+        try:
+            collide = me.appearance.collisions.collideAllWorld
+            p = me.position
+        except Exception:
+            return      # not in the world yet: next frame
+        self.probed = True
+        try:
+            V3 = Math.Vector3
+            a, b = V3(p.x - 10.0, p.y + 1.0, p.z), V3(p.x + 10.0, p.y + 1.0, p.z)
+            n = NATIVE_PROBE_CALLS
+            from_c = self.module.call_cost(collide, (a, b), n) / n
+            t0 = time.clock()
+            for _ in xrange(n):
+                collide(a, b)
+            from_py = (time.clock() - t0) / n
+            rounds = 100000
+            spin_c = self.module.spin(rounds) / rounds
+            t0 = time.clock()
+            x, y, z, acc = 0.5, 0.25, 0.125, 0.0
+            for i in xrange(rounds):
+                k = 1.0 / (x * x + y * y + z * z + (i & 7))
+                acc += x * k + y * k * 0.5 + z * k * 0.25
+            spin_py = (time.clock() - t0) / rounds
+            log('native probe: collideAllWorld %.2f us from C, %.2f us from Python; float work '
+                '%.3f us in C, %.3f us in Python (%.0fx)'
+                % (from_c * 1e6, from_py * 1e6, spin_c * 1e6, spin_py * 1e6,
+                   spin_py / max(spin_c, 1e-9)))
+        except Exception:
+            log('native probe failed', traceback.format_exc())
 
 
 def _hook_shots():
