@@ -115,6 +115,14 @@ MODS = {
                        u'к стандартным x2–x25',
         'dirs': [],
     },
+    'vegetation': {
+        'version_file': 'vegetation/mod/mod_vegetation.py',
+        'built': 'vegetation/build/vegetation_{version}.mtmod',
+        'name': u'Коллайдеры растительности',
+        'description': u'Показывает коллайдеры деревьев и кустов: зелёные — маскируют, '
+                       u'жёлтые — частично, красные — нет. F2 — вкл/выкл, F3 — показать/скрыть',
+        'dirs': [],
+    },
 }
 # third-party mods: the launcher downloads their official archive, nothing is re-uploaded here
 EXTERNAL = {
