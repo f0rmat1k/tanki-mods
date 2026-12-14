@@ -151,12 +151,12 @@
     "vegetation": {
       "description": "Показывает коллайдеры деревьев и кустов: зелёные — маскируют, жёлтые — частично, красные — нет. F2 — вкл/выкл, F3 — показать/скрыть",
       "dirs": [],
-      "file": "vegetation_1.10.0.mtmod",
+      "file": "vegetation_1.12.0.mtmod",
       "name": "Коллайдеры растительности",
-      "sha256": "0b288b6fbf3d4e821d6400c07bc8d9137497aa25bdffaf9bd006a2c0e3b81203",
-      "size": 566654,
-      "url": "https://github.com/f0rmat1k/tanki-mods/releases/download/vegetation-v1.10.0/vegetation_1.10.0.mtmod",
-      "version": "1.10.0"
+      "sha256": "b276ffacd7e7ef25d9bd8ace8f2691425d0747cdd284b0b7a76f5201c879b442",
+      "size": 662158,
+      "url": "https://github.com/f0rmat1k/tanki-mods/releases/download/vegetation-v1.12.0/vegetation_1.12.0.mtmod",
+      "version": "1.12.0"
     },
     "xvm": {
       "client": "1.47.0.0",
