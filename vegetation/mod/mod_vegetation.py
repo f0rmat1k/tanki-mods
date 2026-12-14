@@ -1,6 +1,6 @@
 import traceback
 from .vegetation_pyd import bootstrap
-VERSION = '1.10.0'
+VERSION = '1.12.0'
 
 
 def init():

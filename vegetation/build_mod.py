@@ -102,6 +102,16 @@ def main():
             bm.compile27(py, pyc, fake_path)
             dst.write(pyc, 'res/' + fake_path + 'c')
 
+        sources = os.path.join(pkg_dir, 'wsv')
+        for path in sorted(glob.glob(os.path.join(sources, '**', '*.py'), recursive=True)):
+            rel = os.path.relpath(path, pkg_dir).replace(os.sep, '/')
+            resource = 'mods/vegetation/python/' + rel
+            # Validate source with the same interpreter as the game.
+            check = os.path.join(pyc_dir, rel + 'c')
+            os.makedirs(os.path.dirname(check), exist_ok=True)
+            bm.compile27(path, check, resource)
+            dst.write(path, 'res/' + resource)
+
     size = os.path.getsize(target)
     print('built %s (%d bytes)' % (target, size))
 
