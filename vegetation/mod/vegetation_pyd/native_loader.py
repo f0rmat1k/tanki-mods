@@ -1,7 +1,7 @@
 import hashlib, imp, os, sys, ResMgr
 MODULE_NAME = 'wotstat_vegetation_native'
-NATIVE_RESOURCE_PATH = 'mods/vegetation/native/' + MODULE_NAME + '.pyd'
-LESTA_BRIDGE_RESOURCE_PATH = 'mods/vegetation/native/python27.dll'
+NATIVE_RESOURCE_PATH = 'mods/vegetation/native/vegetation_native.pyd'
+LESTA_BRIDGE_RESOURCE_PATH = 'mods/vegetation/native/veg_py27.dll'
 
 
 def _readResourcePayload(resourcePath):
@@ -59,10 +59,13 @@ def loadNative(version):
     cacheRoot = _getCacheRoot(version, digest)
     if not os.path.isdir(cacheRoot):
         os.makedirs(cacheRoot)
-    if isLesta and sys.modules.get('python27') is None:
-        bridgePath = os.path.join(cacheRoot, 'python27.dll')
+    if isLesta:
+        bridgePath = os.path.join(cacheRoot, 'veg_py27.dll')
         _writeIfChanged(bridgePath, bridgePayload)
+        saved = sys.modules.get('python27')
         imp.load_dynamic('python27', bridgePath)
-    modulePath = os.path.join(cacheRoot, MODULE_NAME + '.pyd')
+        if saved is not None:
+            sys.modules['python27'] = saved
+    modulePath = os.path.join(cacheRoot, 'vegetation_native.pyd')
     _writeIfChanged(modulePath, nativePayload)
     return imp.load_dynamic(MODULE_NAME, modulePath)
