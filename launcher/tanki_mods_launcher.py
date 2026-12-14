@@ -19,6 +19,8 @@ deleted. Older versions of any mod (<id>_<version>.mtmod next to a newer one) ar
 mods/configs/tanki-mods/old_versions when that option is on. The storage does not grow for ever:
 folders older than OLD_KEEP_DAYS are deleted on the next clean-up (the newest one is kept
 whatever its age), and a button under the checkbox empties the whole storage with a confirmation.
+With the game "Играть" also starts the launcher again in the background with --watch-crashes: it keeps
+the Lesta crash reports in <game>/crash_dumps before the crash handler deletes them (crash_watch.py).
 """
 import hashlib
 import json
@@ -38,7 +40,7 @@ import zipfile
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-VERSION = '1.7.0'
+VERSION = '1.8.0'
 REPO = 'f0rmat1k/tanki-mods'
 MANIFEST_URL = 'https://raw.githubusercontent.com/%s/main/manifest.json' % REPO
 RELEASES_URL = 'https://github.com/%s/releases' % REPO
@@ -132,6 +134,23 @@ def start_game(game, popen=subprocess.Popen):
     reset_dll_directory()
     popen([exe], cwd=game, env=clean_env(), close_fds=True)
     return exe
+
+
+def crash_watch_command(game):
+    """The launcher itself again, with --watch-crashes: see crash_watch.py."""
+    if getattr(sys, 'frozen', False):
+        return [sys.executable, '--watch-crashes', game]
+    py = sys.executable
+    pyw = os.path.join(os.path.dirname(py), 'pythonw.exe')   # no console window when there is one
+    return [pyw if os.path.isfile(pyw) else py, os.path.abspath(__file__), '--watch-crashes', game]
+
+
+def start_crash_watch(game, popen=subprocess.Popen):
+    """Keep the game's crash reports: a background process copies what the Lesta crash handler
+    writes into <game>/crash_dumps before the handler deletes it, while the game runs."""
+    flags = 0x00000008 | 0x00000200   # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    popen(crash_watch_command(game), cwd=game, env=clean_env(reset_frozen=True), close_fds=True,
+          creationflags=flags if os.name == 'nt' else 0)
 
 
 # ---- self-update ----
@@ -1615,6 +1634,10 @@ class Launcher(tk.Tk):
                           clean_old=clean_old)
             if launch:
                 start_game(game)
+                try:
+                    start_crash_watch(game)
+                except Exception as e:   # the game is started anyway
+                    self.events.put(('log', u'Ловушка вылетов не запустилась: %s' % e))
                 self.events.put(('log', u'Запускаю игру…'))
                 self.events.put(('started', None))
             else:
@@ -1623,6 +1646,10 @@ class Launcher(tk.Tk):
 
 
 def main():
+    if len(sys.argv) > 2 and sys.argv[1] == '--watch-crashes':
+        import crash_watch
+        crash_watch.run(sys.argv[2])
+        return
     if os.name == 'nt':
         try:   # sharp text on scaled screens; sizes above go through px()
             import ctypes
