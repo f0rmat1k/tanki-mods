@@ -148,6 +148,16 @@
       "url": "https://github.com/f0rmat1k/tanki-mods/releases/download/sniper_zoom-v0.2.1/sniper_zoom_0.2.1.mtmod",
       "version": "0.2.1"
     },
+    "vegetation": {
+      "description": "Показывает коллайдеры деревьев и кустов: зелёные — маскируют, жёлтые — частично, красные — нет. F2 — вкл/выкл, F3 — показать/скрыть",
+      "dirs": [],
+      "file": "vegetation_1.2.0.mtmod",
+      "name": "Коллайдеры растительности",
+      "sha256": "a68f3f759ca32af7be248b37145b1ac43056694792e1bf3a8f222a62c6dbc002",
+      "size": 562713,
+      "url": "https://github.com/f0rmat1k/tanki-mods/releases/download/vegetation-v1.2.0/vegetation_1.2.0.mtmod",
+      "version": "1.2.0"
+    },
     "xvm": {
       "client": "1.47.0.0",
       "description": "Оленемер, расширенные маркеры, карусель и многое другое.",
