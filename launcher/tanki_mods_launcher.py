@@ -44,6 +44,8 @@ MANIFEST_URL = 'https://raw.githubusercontent.com/%s/main/manifest.json' % REPO
 RELEASES_URL = 'https://github.com/%s/releases' % REPO
 SETTINGS = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), 'tanki-mods',
                         'launcher.json')
+TOKEN_FILE = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), 'tanki-mods',
+                          'github-token.dpapi')
 GAME_CENTER_PREFS = r'C:\ProgramData\Lesta\GameCenter\preferences.xml'
 GAME_EXES = ('Tanki.exe', 'WorldOfTanks.exe')
 USER_AGENT = 'tanki-mods-launcher/' + VERSION
@@ -414,17 +416,88 @@ def unpack_zip(game, client, path, root):
     return packages
 
 
+# ---- GitHub token (DPAPI) ----
+
+def _dpapi_encrypt(data):
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
+    class Blob(ct.Structure):
+        _fields_ = [('size', wt.DWORD), ('data', ct.c_void_p)]
+
+    raw = data.encode('utf-8') if isinstance(data, str) else data
+    buf = ct.create_string_buffer(raw)
+    src, dst = Blob(len(raw), ct.addressof(buf)), Blob()
+    if not ct.WinDLL('crypt32', use_last_error=True).CryptProtectData(
+            ct.byref(src), None, None, None, None, 0, ct.byref(dst)):
+        raise ct.WinError(ct.get_last_error())
+    try:
+        return ct.string_at(dst.data, dst.size)
+    finally:
+        ct.windll.kernel32.LocalFree(ct.c_void_p(dst.data))
+
+
+def _dpapi_decrypt(data):
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
+    class Blob(ct.Structure):
+        _fields_ = [('size', wt.DWORD), ('data', ct.c_void_p)]
+
+    buf = ct.create_string_buffer(data)
+    src, dst = Blob(len(data), ct.addressof(buf)), Blob()
+    if not ct.WinDLL('crypt32', use_last_error=True).CryptUnprotectData(
+            ct.byref(src), None, None, None, None, 1, ct.byref(dst)):
+        raise ct.WinError(ct.get_last_error())
+    try:
+        return ct.string_at(dst.data, dst.size).decode('utf-8')
+    finally:
+        ct.memset(dst.data, 0, dst.size)
+        ct.windll.kernel32.LocalFree(ct.c_void_p(dst.data))
+
+
+def save_token(token):
+    os.makedirs(os.path.dirname(TOKEN_FILE), exist_ok=True)
+    with open(TOKEN_FILE, 'wb') as f:
+        f.write(_dpapi_encrypt(token.strip()))
+
+
+def load_token():
+    try:
+        with open(TOKEN_FILE, 'rb') as f:
+            return _dpapi_decrypt(f.read())
+    except (OSError, Exception):
+        return None
+
+
+def clear_token():
+    try:
+        os.remove(TOKEN_FILE)
+    except OSError:
+        pass
+
+
+def _auth_headers():
+    headers = {'User-Agent': USER_AGENT}
+    token = load_token()
+    if token:
+        headers['Authorization'] = 'Bearer ' + token
+    return headers
+
+
 # ---- network ----
 
 def fetch(url, timeout=30):
-    req = urllib.request.Request(url, headers={'User-Agent': USER_AGENT, 'Cache-Control': 'no-cache'})
+    headers = _auth_headers()
+    headers['Cache-Control'] = 'no-cache'
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
 
 
 def download(url, path, size, sha256, progress):
     """Download url into path, checking size and SHA-256; progress(done, total)."""
-    req = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
+    req = urllib.request.Request(url, headers=_auth_headers())
     h = hashlib.sha256()
     done = 0
     with urllib.request.urlopen(req, timeout=60) as r, open(path, 'wb') as f:
@@ -962,8 +1035,10 @@ class Launcher(tk.Tk):
 
         btns = tk.Frame(row, bg=PANEL)
         btns.grid(row=0, column=1, sticky='e')
+        self.token_btn = FlatButton(btns, u'Токен', self._token_dialog, 'ghost', pady=12)
+        self.token_btn.pack(side='left')
         self.log_btn = FlatButton(btns, u'Журнал', self.toggle_log, 'ghost', pady=12)
-        self.log_btn.pack(side='left')
+        self.log_btn.pack(side='left', padx=(px(10), 0))
         self.check_btn = FlatButton(btns, u'Проверить обновления', self.check_updates, pady=12)
         self.check_btn.pack(side='left', padx=(px(10), 0))
         self.apply_btn = FlatButton(btns, u'Обновить', self.apply, 'outline',
@@ -1358,6 +1433,61 @@ class Launcher(tk.Tk):
         self.banner.pack_forget()
 
     # -- actions --
+
+    def _token_dialog(self):
+        dlg = tk.Toplevel(self)
+        dlg.title(u'GitHub-токен')
+        dlg.configure(bg=BG)
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        dlg.grab_set()
+
+        body = tk.Frame(dlg, bg=BG, padx=px(24), pady=px(20))
+        body.pack(fill='both')
+
+        has_token = load_token() is not None
+        hint = (u'Токен сохранён (зашифрован DPAPI).\n'
+                u'Вставьте новый или очистите.' if has_token else
+                u'Репозиторий приватный — нужен GitHub Personal Access Token\n'
+                u'с правом Contents: Read-only на f0rmat1k/tanki-mods.\n'
+                u'Settings → Developer settings → Fine-grained tokens.')
+        tk.Label(body, text=hint, font=FONT_SMALL, fg=MUTED, bg=BG, justify='left',
+                 wraplength=px(380)).pack(anchor='w', pady=(0, px(12)))
+
+        tk.Label(body, text=u'Токен:', font=FONT_SEMI, fg=TEXT, bg=BG).pack(anchor='w')
+        entry = tk.Entry(body, width=50, bg=CARD, fg=TEXT, insertbackground=TEXT,
+                         relief='flat', font=FONT_BODY, highlightthickness=1,
+                         highlightbackground=BORDER2, show=u'•')
+        entry.pack(fill='x', pady=(px(4), px(16)), ipady=px(8))
+        entry.focus_set()
+
+        btns = tk.Frame(body, bg=BG)
+        btns.pack(fill='x')
+
+        def do_save():
+            token = entry.get().strip()
+            if token:
+                save_token(token)
+                self.say(u'Токен сохранён')
+            dlg.destroy()
+
+        def do_clear():
+            clear_token()
+            self.say(u'Токен удалён')
+            dlg.destroy()
+
+        FlatButton(btns, u'Сохранить', do_save, 'primary', pady=8).pack(side='right')
+        if has_token:
+            FlatButton(btns, u'Удалить токен', do_clear, 'ghost', pady=8).pack(
+                side='right', padx=(0, px(10)))
+        FlatButton(btns, u'Отмена', dlg.destroy, 'ghost', pady=8).pack(
+            side='right', padx=(0, px(10)))
+        entry.bind('<Return>', lambda e: do_save())
+
+        dlg.update_idletasks()
+        x = self.winfo_x() + (self.winfo_width() - dlg.winfo_reqwidth()) // 2
+        y = self.winfo_y() + (self.winfo_height() - dlg.winfo_reqheight()) // 2
+        dlg.geometry('+%d+%d' % (x, y))
 
     def toggle_log(self):
         self.show_log = not self.show_log
