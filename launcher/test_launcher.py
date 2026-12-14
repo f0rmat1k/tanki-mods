@@ -27,6 +27,55 @@ def make_file(path, data):
             'url': pathlib.Path(path).as_uri(), 'file': os.path.basename(path)}
 
 
+def crash_watch_test(tmp):
+    """A report appears in win64/Reports, grows, is deleted: its copy stays in crash_dumps."""
+    import crash_watch as W
+    game = os.path.join(tmp, 'crash_game')
+    report = os.path.join(game, 'win64', 'Reports', 'abc123')
+    os.makedirs(report)
+    t = [2000000000.0]
+    events = []      # what happens at which look: the crash handler's doing
+    def clock():
+        return t[0]
+    def sleep(dt):
+        t[0] += dt
+        look = round((t[0] - 2000000000.0) / W.POLL)
+        if look == 10:
+            with open(os.path.join(report, 'python.log'), 'w') as f:
+                f.write('log')
+            with open(os.path.join(report, 'Tanki.dmp'), 'wb') as f:
+                f.write(b'MDMP')            # not a whole dump: the reading says so
+        elif look == 12:
+            with open(os.path.join(report, 'Tanki.dmp'), 'ab') as f:
+                f.write(b'\0' * 100)       # still being written
+        elif look == 30:
+            shutil.rmtree(report)           # uploaded and deleted
+        events.append(look)
+    running = lambda: t[0] - 2000000000.0 < 5.0  # the game runs 5 s, then crashes
+    W.run(game, running=running, sleep=sleep, clock=clock)
+    keep = os.path.join(game, 'crash_dumps')
+    dirs = [d for d in os.listdir(keep) if os.path.isdir(os.path.join(keep, d))]
+    assert len(dirs) == 1 and dirs[0].endswith('_abc123'), dirs
+    kept = os.path.join(keep, dirs[0])
+    assert sorted(os.listdir(kept)) == ['Tanki.dmp', 'Tanki.dmp.txt', 'python.log'], os.listdir(kept)
+    assert os.path.getsize(os.path.join(kept, 'Tanki.dmp')) == 104, 'copied before it was whole'
+    assert 'modules outside Windows (0)' in open(os.path.join(kept, 'Tanki.dmp.txt')).read()
+    log = open(os.path.join(keep, 'watch.log'), encoding='utf-8').read()
+    assert 'the game has gone' in log and 'done, 1 dump(s) kept' in log, log
+    # it stopped a minute after the game had gone, not before
+    assert W.AFTER_EXIT <= t[0] - 2000000000.0 - 5.0 <= W.AFTER_EXIT + 2 * W.GAME_CHECK, t[0]
+    # only the newest KEEP_CRASHES folders stay
+    for k in range(7):
+        os.makedirs(os.path.join(keep, '2026-01-0%d_00-00-00_x' % (k + 1)))
+    W.prune(keep, log=lambda text: None)
+    dirs = sorted(d for d in os.listdir(keep) if os.path.isdir(os.path.join(keep, d)))
+    assert len(dirs) == W.KEEP_CRASHES and dirs[-1] == kept.split(os.sep)[-1], dirs
+    # a game that never starts: it gives up
+    t[0] = 2000000000.0
+    W.run(game, running=lambda: False, sleep=lambda dt: t.__setitem__(0, t[0] + dt), clock=clock)
+    assert W.START_WAIT <= t[0] - 2000000000.0 <= W.START_WAIT + 2 * W.GAME_CHECK, t[0]
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix='launcher_test_')
     try:
@@ -124,6 +173,14 @@ def main():
         assert started[0][:2] == ([os.path.join(game, 'Tanki.exe')], game) and exe.endswith('Tanki.exe')
         assert not any(k.startswith('_PYI') for k in started[0][2]), 'launcher env leaked into the game'
         del os.environ['_PYI_APPLICATION_HOME_DIR']
+
+        # ... and the crash watcher beside it: the launcher again with --watch-crashes
+        spawned = []
+        L.start_crash_watch(game, popen=lambda args, **kw: spawned.append((args, kw)))
+        args, kw = spawned[0]
+        assert args[-2:] == ['--watch-crashes', game] and kw['cwd'] == game, spawned
+        assert args[-3].endswith('tanki_mods_launcher.py'), args
+        crash_watch_test(tmp)
 
         # self-update: the running exe goes aside as .old, the new one takes its place
         own = os.path.join(tmp, 'tanki-mods-launcher.exe')

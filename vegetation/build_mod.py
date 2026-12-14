@@ -36,9 +36,9 @@ META = """\
 # (source path in original .mtmod, destination path in our .mtmod)
 NATIVE_FILES = [
     ('res/mods/wotstat-vegetation-pyd/native/wotstat_vegetation_native.pyd',
-     'res/mods/vegetation/native/wotstat_vegetation_native.pyd'),
+     'res/mods/vegetation/native/vegetation_native.pyd'),
     ('res/mods/wotstat-vegetation-pyd/native/python27.dll',
-     'res/mods/vegetation/native/python27.dll'),
+     'res/mods/vegetation/native/veg_py27.dll'),
     ('res/mods/wotstat-vegetation-pyd/textures/green.dds',
      'res/mods/vegetation/textures/green.dds'),
     ('res/mods/wotstat-vegetation-pyd/textures/red.dds',
@@ -81,7 +81,10 @@ def main():
         dst.writestr('meta.xml', META % (MOD_ID, ver, MOD_NAME, MOD_DESCRIPTION))
 
         for src_path, dst_path in NATIVE_FILES:
-            dst.writestr(dst_path, src.read(src_path))
+            payload = src.read(src_path)
+            if dst_path.endswith('.pyd'):
+                payload = payload.replace(b'python27.dll\x00', b'veg_py27.dll\x00')
+            dst.writestr(dst_path, payload)
 
         mod_dir = os.path.join(HERE, 'mod')
         py_base = 'scripts/client/gui/mods/'
