@@ -31,7 +31,7 @@ FILES[hm.NATIVE_PACKAGED] = open(os.path.join(TESTS_DIR, '..', 'build', 'native'
                                               'heatmap_native.pyd'), 'rb').read()
 STATE.cam = look_at((0.0, 6.0, -12.0), (2.5, 1.5, 22.0))
 STATE.target = enemy
-battle_with(quality=8, hide_covered=True, best_point=False)
+battle_with(native=True, quality=8, hide_covered=True, best_point=False)
 frames(100)
 g.native.tried = False
 module = g.native.load()

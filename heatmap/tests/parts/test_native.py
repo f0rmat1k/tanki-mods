@@ -16,6 +16,16 @@ def fresh():
     return hm.Native(g)
 
 
+check(hm.DEFAULTS['native'] is False and g.cfg['native'] is False,
+      'native helpers are off by default')
+del g.cfg['native']
+n = fresh()
+check(n.load() is None and any('off in the settings' in l for l in lines),
+      'missing native flag skips loading')
+n.module = type('Stub', (object,), {'pass_new': None})()
+check(n.pass_module() is None, 'missing native flag disables C passes')
+g.cfg['native'] = True
+
 # no helpers in the package: the mod goes on without them
 n = fresh()
 check(n.load() is None and n.tried and any('no mods/heatmap/heatmap_native.pyd' in l for l in lines),

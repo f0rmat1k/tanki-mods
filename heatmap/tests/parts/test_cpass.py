@@ -15,7 +15,7 @@ if not os.path.isfile(HOST_PYD):
 FILES[hm.NATIVE_PACKAGED] = open(HOST_PYD, 'rb').read()
 STATE.cam = look_at((0.0, 6.0, -12.0), (2.5, 1.5, 22.0))
 STATE.target = enemy
-battle_with(quality=8, hide_covered=True, best_point=True)
+battle_with(native=True, quality=8, hide_covered=True, best_point=True)
 frames(300)
 g.native.tried = False      # the harness's first battle tried it before the file was there
 module = g.native.load()

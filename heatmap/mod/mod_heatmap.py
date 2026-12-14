@@ -108,7 +108,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.20.0'
+__version__ = '1.20.1'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -172,7 +172,7 @@ DEFAULTS = {
     'spot_light_x': 0,        # where the light is: pixels right of the middle of the screen ...
     'spot_light_y': 150,      # ... and up from its bottom, on a screen 1080 lines high
     '_camo': {},              # concealment of your vehicles from the hangar: measured, not set
-    'native': True,           # use the native helpers (needs the bridge OpenWG loads with XVM)
+    'native': False,          # opt in only while investigating crashes on battle exit
     'maps_dds': False,        # the maps and the compass as uncompressed DDS, not PNG: the
                               # antivirus does not hold up every new picture (some 2 ms each).
                               # Off since 1.18.0: the game crashed loading the hangar after the
@@ -6154,7 +6154,7 @@ class Native(object):
     def pass_module(self):
         """The module, when it can cast a pass: loaded, new enough, not turned off."""
         m = self.module
-        if m is None or self.pass_failed or not self.owner.cfg.get('native', True):
+        if m is None or self.pass_failed or not self.owner.cfg.get('native', False):
             return None
         return m if hasattr(m, 'pass_new') else None
 
@@ -6167,7 +6167,7 @@ class Native(object):
         if self.tried:
             return self.module
         self.tried = True
-        if not self.owner.cfg.get('native', True):
+        if not self.owner.cfg.get('native', False):
             log('native: off in the settings')
             return None
         try:
