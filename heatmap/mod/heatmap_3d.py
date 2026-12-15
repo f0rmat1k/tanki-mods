@@ -15,6 +15,12 @@ NODES = {1: 'hull', 2: 'turret', 3: 'Gun'}
 PLANE_PROJECTION = 32   # VehicleStickers.StickerAttributes.IS_PLANE_PROJECTION
 MAX_SIDE = 128
 MARGIN = 0.25          # extend the projection segment past the sampled surface
+PROBE_PERIOD = 0.12
+CLEAR_DELAY = 0.32     # avoid repeated switches at fence gaps and cover edges
+# Interior of the hull and turret, in fractions along each bounding box axis.
+PROBES = ((1, .5, .56, .5), (2, .5, .67, .5),
+          (1, .18, .45, .5), (1, .82, .45, .5),
+          (1, .5, .55, .18), (1, .5, .55, .82))
 
 
 class Surface(object):
@@ -48,7 +54,7 @@ class Surface(object):
         return inv.applyPoint(Math.Vector3(*[
             v.pos[i] + v.right[i] * x + v.up[i] * y + v.fwd[i] * z for i in xrange(3)]))
 
-    def textures(self, codes, palette, encode, result):
+    def textures(self, codes, palette, encode, result, columns=0):
         """Reproject actual hits, after occlusion and seams, into each part's own
         square image. A closer surface wins when two samples land on one texel."""
         for part, hits in self.samples.iteritems():
@@ -79,23 +85,54 @@ class Surface(object):
             cx = x0 + (side * .5 - left - .5) * pitch
             cy = y1 - (side * .5 - top - .5) * pitch
             pixels, depths = bytearray(side * side), [1e9] * (side * side)
+            source = [-1] * (side * side) if columns else None
             for n, (idx, x, y, z) in enumerate(hits):
                 col = left + int(.5 + (x - x0) / pitch)
                 row = top + int(.5 + (y1 - y) / pitch)
                 k = row * side + col
                 if z < depths[k]:
                     pixels[k], depths[k] = codes[idx], z
+                    if columns:
+                        source[k] = idx
                 if not n & 127:
                     yield
+            # Perspective stretches the far side of a sloped plate. Cover a
+            # one-texel crack only between adjacent *measured* cells of the
+            # same part. Never cross an unseen cell or a depth break.
+            if columns:
+                for j in xrange(top, top + height):
+                    begin = j * side + left
+                    for k in xrange(begin, begin + width):
+                        if pixels[k]:
+                            continue
+                        a, b = k - 1, k + 1
+                        if (source[a] < 0 or source[b] != source[a] + 1 or
+                                source[b] % columns == 0):
+                            a, b = k - side, k + side
+                            if source[a] < 0 or source[b] != source[a] + columns:
+                                continue
+                        if abs(depths[a] - depths[b]) < 3. * pitch:
+                            pixels[k] = pixels[a if depths[a] <= depths[b] else b]
+                    if not j & 7:
+                        yield
             rows = [palette[0] * side] * side
+            pick = palette.__getitem__
             for j in xrange(top, top + height):
-                rows[j] = b''.join(palette[c] for c in pixels[j * side:(j + 1) * side])
+                rows[j] = b''.join(map(pick, pixels[j * side:(j + 1) * side]))
                 if not j & 15:
                     yield
             inv = self.inverse[part]
             start = self._point(inv, cx, cy, z0 - MARGIN)
             end = self._point(inv, cx, cy, z1 + MARGIN)
             up = inv.applyVector(Math.Vector3(*self.view.up))
+            # Avoid sub-32px source images for thin parts and distant targets.
+            # Repeat texels exactly, preserving their world-space footprint.
+            if side < 32:
+                repeat = 32 // side
+                rows = [b''.join(row[i:i + 4] * repeat for i in xrange(0, len(row), 4))
+                        for row in rows]
+                rows = [row for row in rows for _ in xrange(repeat)]
+                side = 32
             result[part] = (encode(side, side, rows), start, end, size, up)
             yield
 
@@ -114,6 +151,53 @@ class Projector(object):
         self.layers = {}
         self.updates = 0
         self.peak = 0.0
+        self.auto = self.flat = False
+        self.probe_id = None
+        self.next_probe = self.hold_until = 0.
+        self.probe_failed = False
+
+    def _obstacle(self, corners, view):
+        # A shot visibility test skips TRIANGLE_PROJECTILENOCOLLIDE (128).
+        # For display, also include visual blockers such as light fences.
+        # This broader query NEVER decides which cells the player can see.
+        origin = Math.Vector3(*view.pos)
+        if len(corners) < 16:
+            return True
+        for part, x, y, z in PROBES:
+            base = part * 8
+            if base + 8 > len(corners):
+                continue
+            a, b, c, d = (corners[base + k] for k in (0, 4, 2, 1))
+            point = Math.Vector3(*[a[i] + x * (b[i] - a[i]) + y * (c[i] - a[i])
+                                   + z * (d[i] - a[i]) for i in xrange(3)])
+            if BigWorld.collideSegment(self.space, origin, point, 0) is not None:
+                return True
+        return False
+
+    def select(self, target_id, corners, view, now):
+        """Auto renderer. Run even when a stationary map needs no new rays."""
+        changed_target = target_id != self.probe_id
+        if not changed_target and now < self.next_probe:
+            return False
+        if changed_target:
+            self.probe_id = target_id
+            self.hold_until = 0.
+        self.next_probe = now + PROBE_PERIOD
+        blocked = True
+        if not self.probe_failed:
+            try:
+                blocked = self._obstacle(corners, view)
+            except Exception as error:
+                self.probe_failed = True
+                self.log('auto probe failed, using 2D: %s' % error)
+        if blocked:
+            self.hold_until = now + CLEAR_DELAY
+        flat = blocked or now < self.hold_until
+        changed = flat != self.flat
+        self.flat = flat
+        if changed or changed_target:
+            self.log('auto map: %s for %s' % ('2D' if flat else '3D', target_id))
+        return changed
 
     def begin(self, target, view, step):
         return Surface(target, view, step)

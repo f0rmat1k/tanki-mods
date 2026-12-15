@@ -109,4 +109,35 @@ still, _, _ = run_pass()
 moving, n_moving, _ = run_pass(slices=True, move=(0.6, 0.4))
 diff = sum(1 for a, b in zip(still[0], moving[0]) if a != b)
 check(n_moving > 10 and diff <= still[1], 'driving on mid-pass: the same map (%d cells differ)' % diff)
+
+# Observe the actual start points used by the pass for two views of the
+# same vehicle, including parallax smaller than the old two-degree shortcut.
+origin = STATE.player.gunRotator.getCurShotPosition()[0]
+real_collide = enemy.appearance.collisions.collideAllWorld
+def watch(a, b):
+    if (a - origin).length < .0001:
+        traces[0] += 1
+    else:
+        traces[1] += 1
+    return real_collide(a, b)
+
+enemy.appearance.collisions.collideAllWorld = watch
+for height in (2.24, 29.):
+    traces = [0, 0]
+    STATE.cam = look_at((0., height, .5), (1., 1.5, 22.))
+    result, _, _ = run_pass()
+    check(traces[0] > 10 and traces[1] > 10 and any(bytearray(result[0])),
+          'camera height %.2f uses %d actual gun rays after %d visibility rays' %
+          (height, traces[0], traces[1]))
+enemy.appearance.collisions.collideAllWorld = real_collide
+
+rules = hm.Rules(STATE.player.shell, True)
+def sample(hits):
+    return hm._shot_at(enemy, lambda a, b: hits, origin, origin.x, origin.y, origin.z + 24.,
+                       None, None, 0., 0., {}, enemy.getMatinfo, 200., rules, 90., 110., {})
+check(sample([(24., 1., 14, 1)]) == hm.PEN and sample([(24., 1., 25, 2)]) == hm.NO_PEN,
+      'the same shot path can yield both green and red from the material hit')
+check(sample([(21., 1., 14, 1), (24., 1., 14, 1)]) == hm.NO_DAMAGE
+      and sample(None) == hm.NO_DAMAGE,
+      'a roof visible from above cannot inherit the colour of an earlier plate or a missed ray')
 finish()

@@ -350,6 +350,10 @@ check(game.handleKeyEvent(PANEL_KEY) is True and g.panel.visible, 'panel opens i
 check(click(('step', -5)) is True and g.cfg['alpha'] == 0.55 and saved()['alpha'] == 0.55,
       'transparency - in the hangar')
 check(click(q_slider(), at=3.0 / 9.0) and saved()['quality'] == 4, 'the quality slider in the hangar')
+check(click(('render_mode', 'auto')) and saved()['render_mode'] == 'auto'
+      and g.projector is None, 'hangar saves auto without touching the 3D scene')
+check(click(('render_mode', '2d')) and saved()['render_mode'] == '2d',
+      'hangar restores 2D')
 panel_png('panel_hangar.png')
 STATE.player = avatar
 EVENTS.onAvatarReady()

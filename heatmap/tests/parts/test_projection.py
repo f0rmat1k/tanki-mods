@@ -94,13 +94,13 @@ images = {}
 list(surface.textures([hm.PEN, hm.NO_PEN], g.palette, hm.png_rgba, images))
 check(images.keys() == [1], 'only parts with supported, visible samples are projected')
 w, h, rgba = image_rgba(images[1][0])
-check(rgba.count(g.palette[hm.PEN]) == 1 and g.palette[hm.NO_PEN] not in rgba
-      and sum(1 for a in bytearray(rgba[3::4]) if a) == 1,
-      'the closest hit wins the texel, empty texels stay transparent')
+check(w == h == 32 and rgba.count(g.palette[hm.PEN]) == 16 and g.palette[hm.NO_PEN] not in rgba
+      and sum(1 for a in bytearray(rgba[3::4]) if a) == 16,
+      'one 4x4 block after upsampling, closest hit wins, empty texels stay transparent')
 start_world = nodes[1].applyPoint(images[1][1])
 index = rgba.index(g.palette[hm.PEN]) // 4
-offset_x = (index % w + .5 - .5 * w) * images[1][3] / w
-offset_y = (.5 * h - index // w - .5) * images[1][3] / h
+offset_x = (index % w + 2. - .5 * w) * images[1][3] / w
+offset_y = (.5 * h - index // w - 2.) * images[1][3] / h
 sample = Vector3(*[start_world[i] + offset_x * view.right[i] + offset_y * view.up[i]
                    for i in range(3)])
 expected = Vector3(*[view.pos[i] + view.fwd[i] * (32. - proj.MARGIN) for i in range(3)])
@@ -123,6 +123,17 @@ check(Sticker.uploads == 2 and len(attached(nodes)) == 1,
       'a changed PNG replaces the old sticker without adding a model')
 projector.clear()
 
+def gap_coverage(second_column):
+    pair = proj.Surface(enemy, view, .01)
+    pair.hit(1, 0, 0., 0., 30.)
+    pair.hit(1, second_column, .02, 0., 30.)
+    result = {}
+    list(pair.textures([hm.NO_PEN] * 4, g.palette, hm.png_rgba, result, 4))
+    return image_rgba(result[1][0])[2].count(g.palette[hm.NO_PEN])
+
+check(gap_coverage(1) == 48 and gap_coverage(2) == 32,
+      'adjacent originals can bridge a projection crack, an occluded sample stays transparent')
+
 STATE.target = enemy
 battle_with(quality=5, hide_covered=True, best_point=True, show_all_visible=False, xray='off')
 check(g.projector is None and g.comp.visible, 'default 2D')
@@ -136,11 +147,25 @@ frames(600)
 parts = sorted(s.part for s in attached(nodes))
 check(1 in parts and 2 in parts and len(parts) == len(set(parts)),
       'one attachment per visible part across passes: %r' % parts)
-check(not g.comp.visible and g.pic is not None, 'no duplicate 2D map')
+check(g.comp.visible and g.pic is not None and
+      0 < ord(g.projector.tint[hm.PEN][3]) < ord(g.palette[hm.PEN][3]),
+      'unlit tint is weaker than an opaque duplicate')
+check(PNGS[-1][0] == hm.map_from_codes(bytearray(PUBLISHED[-1][0]), PUBLISHED[-1][1],
+                                       PUBLISHED[-1][2], g.projector.tint),
+      'the tint covers exactly the calculated cells, including the tracks')
+check(g.projector.tint[hm.NO_PEN][:3] == b'\xff\x00\x00'
+      and g.projector.colours[hm.RICOCHET][:3] == b'\xff\x20\x48'
+      and g.palette[hm.RICOCHET][:3] == b'\x88\x00\x00',
+      'opaque red channel and vivid ricochet colour in 3D keep the 2D palette intact')
 for sticker in attached(nodes):
     w, h, rgba = image_rgba(sticker.data)
-    check(w == h <= 128 and any(bytearray(rgba[3::4])) and 0 in bytearray(rgba[3::4]),
+    check(32 <= w == h <= 128 and any(bytearray(rgba[3::4])) and 0 in bytearray(rgba[3::4]),
           'part %d has a bounded transparent PNG with visible samples' % sticker.part)
+g.apply_settings({'projection_boost': 0.})
+frames(450)
+check(attached(nodes) and not g.comp.visible, 'zero boost leaves decals alone')
+g.apply_settings({'projection_boost': .65})
+frames(450)
 WALL['x'] = 100.
 frames(400)
 check(not attached(nodes) and g.projector is not None, 'a wall removes the projected map')
@@ -190,4 +215,98 @@ check(not attached(nodes) and g.projector is None, 'early cleanup at AFTERBATTLE
 EVENTS.onAvatarBecomeNonPlayer()
 EVENTS.onAvatarReady()
 check(g.projector is None, 'the next battle defaults to 2D')
+
+# A fence can be visible to graphics while being skipped by the usual camera
+# query. The physical mask and the automatic renderer must stay independent.
+del ENTITIES[other.id]
+FENCE = dict(active=False, calls=0, broken=False)
+def visible_scene(space, a, b, flags):
+    if flags == 0:
+        FENCE['calls'] += 1
+        if FENCE['broken']:
+            raise RuntimeError('unsupported mask')
+        if FENCE['active']:
+            return Obj(closestPoint=Vector3(0., 1., 12.))
+    return collide_segment(space, a, b, 128)
+
+hm.BigWorld.collideSegment = visible_scene
+g.apply_settings({'quality': 5, 'xray': 'always', 'debug': True})
+frames(400)
+check(g.comp.visible and not FENCE['calls'], 'manual 2D never probes visual obstacles')
+game.handleKeyEvent(PANEL_KEY)
+check(click(('render_mode', 'auto')) and saved()['render_mode'] == 'auto',
+      'menu saves automatic mode')
+panel_png('panel_auto.png')
+g.panel.close()
+frames(500)
+check(g.projector.auto and not g.projector.flat and attached(nodes), 'no obstacle shows 3D')
+calls = FENCE['calls']
+frames(100)
+check(0 < FENCE['calls'] - calls <= 54, 'periodic detection is bounded on a parked target')
+FENCE['active'] = True
+frames(450)
+check(g.projector.flat and not attached(nodes) and g.comp.visible and g.pic
+      and PNGS[-1][0] == PNGS[-1][1], 'a visual-only fence gets a full 2D map')
+FENCE['active'] = False
+frames(15)
+check(g.projector.flat, 'no flicker through a short gap')
+frames(500)
+check(not g.projector.flat and attached(nodes), 'a clear view automatically restores decals')
+WALL['x'] = .2
+frames(450)
+check(g.projector.flat and not attached(nodes) and g.comp.visible and g.pic is not None
+      and enemy.id not in g.xrays, 'partial wall keeps the visible cells on the primary map')
+WALL['x'] = 100.
+frames(550)
+check(g.projector.flat and not attached(nodes) and g.pic is None and not g.comp.visible
+      and enemy.id in g.xrays and g.xrays[enemy.id].comp.visible,
+      'solid cover leaves only the enabled 2D silhouette, even on the primary')
+WALL['x'] = None
+frames(500)
+check(attached(nodes) and enemy.id not in g.xrays, 'no stale silhouette after cover')
+game.handleKeyEvent(shortcut)
+check(g.projector is None and saved()['render_mode'] == 'auto',
+      'hotkey temporarily overrides the menu')
+EVENTS.onAvatarBecomeNonPlayer()
+EVENTS.onAvatarReady()
+frames(500)
+check(g.projector.auto and attached(nodes), 'automatic selection persists across battles')
+FENCE['broken'] = True
+frames(500)
+check(g.projector.flat and not attached(nodes) and g.comp.visible,
+      'unsupported detection API falls back to 2D')
+FENCE['broken'] = False
+FENCE['active'] = True
+game.handleKeyEvent(PANEL_KEY)
+check(click(('render_mode', '3d')) and saved()['render_mode'] == '3d', 'menu saves 3D')
+frames(500)
+check(attached(nodes) and not g.projector.auto, 'manual 3D ignores a visual-only fence')
+check(click(('render_mode', '2d')) and saved()['render_mode'] == '2d'
+      and g.projector is None and not attached(nodes), 'menu returns to 2D immediately')
+g.panel.close()
+frames(500)
+check(g.comp.visible and not g.errors, 'regular map after mode changes')
+
+# A distant target should keep a real grid and 3D decals even if a camera
+# angle changes. A disabled probe mode does not imply a forced flat map.
+FENCE['active'] = False
+enemy.matrix.translation = (0., 0., 375.)
+nodes = geometry(enemy)
+STATE.cam = look_at((0., 3., -12.), (0., 1., 375.))
+g.apply_settings({'render_mode': 'auto', 'quality': 5})
+frames(500)
+check(g.projector and not g.projector.flat and attached(nodes)
+      and PUBLISHED[-1][1] >= 24 and g.comp.visible,
+      'distant 375 m target in auto gets 3D and a %dx%d grid' % PUBLISHED[-1][1:3])
+enemy.matrix.translation = (0., 0., 40.)
+g._drop()
+nodes = geometry(enemy)
+STATE.cam = look_at((0., 30., -12.), (0., 1., 40.))
+frames(600)
+check(g.projector and not g.projector.flat and attached(nodes) and g.comp.visible,
+      'raising the camera preserves the map on an open target')
+game.handleKeyEvent(PANEL_KEY)
+check(click(('reset',)) and saved()['render_mode'] == '2d' and g.projector is None
+      and not attached(nodes), 'reset returns to saved 2D and drops layers')
+g.panel.close()
 finish()

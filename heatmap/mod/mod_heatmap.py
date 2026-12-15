@@ -108,7 +108,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.23.0'
+__version__ = '1.24.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -130,6 +130,8 @@ DEFAULTS = {
     'updates_per_sec': None,  # fast passes per second while something moves
     'hold': 1.0,              # seconds the map stays after the crosshair left the target
     'alpha': 0.5,
+    'render_mode': '2d',      # primary map: 2d / auto (2d behind obstacles) / 3d
+    'projection_boost': 0.65,  # fraction of alpha in the screen tint over 3D, 0: decals only
     'margin': 0.10,           # yellow band: the armor is within this share of the penetration
     'show_allies': False,
     'show_all_visible': False,  # draw heatmaps on all visible enemies, not only the aimed one
@@ -213,6 +215,7 @@ XRAY_GUN_COLOR = (255, 183, 75, 150)
 XRAY_RATE = 2.0               # updates per second for xray silhouettes
 XRAY_MAX = 5                  # most enemies to draw xray silhouettes for
 XRAY_MODES = ('off', 'always', 'key')   # panel cycle order
+RENDER_MODES = (('2d', u'2D'), ('auto', u'Авто'), ('3d', u'3D'))
 XRAY_FOCUS_CELLS = 6000       # cells of the silhouette under the crosshair (others: XRAY_GW*GH)
 XRAY_SLICE_SHARE = 0.5        # share of the time slice the silhouettes get a frame
 
@@ -259,11 +262,10 @@ COVER_GAP = 0.3           # meters before the armor the cover ray stops: tracks 
 SCENE_FLAGS = 128         # the static scene as shells and the aim meet it (AimingSystems)
 COLOR_KEYS = (None, 'pen', 'marginal', 'no_pen', 'ricochet', 'no_damage')
 
-# the game's trace of a shot through a vehicle (_CrosshairShotResults._getAllCollisionDetails)
-TRACE_BACK = 0.1
+# Trace past the selected point to include the rest of the vehicle. Only a
+# first hit at that point can be used to colour it as reachable from the gun.
 TRACE_FORWARD = 20.0
-# the camera ray is reused as the shot when the gun sees the point at nearly the same angle (0.5 deg)
-PARALLAX_COS = math.cos(math.radians(2.0))
+SURFACE_GAP = 0.10
 MAX_HIT_ANGLE = math.pi / 2.0 - 1e-05
 
 
@@ -401,6 +403,9 @@ def _load_config(root):
                 user.pop('quality', None)
             colors = user.pop('colors', None)
             cfg.update(user)
+            if cfg['render_mode'] not in ('2d', 'auto', '3d'):
+                cfg['render_mode'] = DEFAULTS['render_mode']
+                rewrite = True
             if isinstance(colors, dict):
                 cfg['colors'].update(colors)
             cfg['_help'] = DEFAULTS['_help']
@@ -702,6 +707,41 @@ class Rules(object):
         if cos < 1e-05:
             cos = 1e-05
         return armor / cos
+
+
+def _shot_at(target, collide, gun, hx, hy, hz, drift, he_result, min_pp, max_pp,
+             mats, get_mat, full_pp, rules, lo, hi, cache):
+    """The camera only selects a surface. Always evaluate it from the gun.
+    A short trace at the surface can start inside a part that hides it from
+    the gun, especially with a raised camera. Never reuse the camera normal."""
+    dx, dy, dz = hx - gun.x, hy - gun.y, hz - gun.z
+    distance = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if distance < 0.01:
+        return NO_DAMAGE
+    k = TRACE_FORWARD / distance
+    a, b = gun, Math.Vector3(hx + dx * k, hy + dy * k, hz + dz * k)
+    if drift is not None:
+        a, b = drift.applyPoint(a), drift.applyPoint(b)
+    if he_result is not None:
+        details = target.collideSegmentExt(a, b)
+        if not details:
+            return NO_PEN
+        if abs(getattr(details[0], 'dist', distance) - distance) > SURFACE_GAP:
+            return NO_DAMAGE
+        return HE_CODES.get(int(he_result(details, full_pp, rules.shell, min_pp, max_pp, target)),
+                            NO_PEN)
+    hits = collide(a, b)
+    if not hits or abs(hits[0][0] - distance) > SURFACE_GAP:
+        return NO_DAMAGE
+    # Spacing matters for a jet crossing several materials. Reuse an answer
+    # only when the material stack and angles are the same.
+    if cache is None or (rules.jet_loss and len(hits) > 1):
+        return shot_code(hits, mats, get_mat, full_pp, rules, lo, hi)
+    key = tuple((h[3], h[2], int(h[1] * 1000)) for h in hits)
+    code = cache.get(key)
+    if code is None:
+        code = cache[key] = shot_code(hits, mats, get_mat, full_pp, rules, lo, hi)
+    return code
 
 
 def shot_code(hits, mats, get_mat, full_pp, rules, lo, hi):
@@ -1454,7 +1494,7 @@ P_BUTTON = (59, 63, 69, 255)
 LEGEND = (('pen', u'пробитие'), ('marginal', u'на грани'), ('no_pen', u'нет'),
           ('ricochet', u'рикошет'), ('no_damage', u'без урона'))
 # what "defaults" in the panel puts back
-PANEL_DEFAULTS = ('enabled', 'quality') + TUNING_KEYS + ('alpha', 'hide_covered',
+PANEL_DEFAULTS = ('enabled', 'quality', 'render_mode') + TUNING_KEYS + ('alpha', 'hide_covered',
                   'best_point', 'show_allies', 'show_all_visible', 'xray', 'threat_marks',
                   'clip_marks', 'aim_compass', 'fire_count', 'own_front')
 TRANSPARENCY_STEP = 5     # percent
@@ -1582,7 +1622,7 @@ def render_panel(cfg, res, font, measured=None):
     W, PAD, ROW = PANEL_W, P_PAD, P_ROW
     th = font.height if font is not None else 14
     width = font.width if font is not None else (lambda text: 0)
-    h = P_HEADER + 8 + ROW * 14 + P_HINT_ROW + P_FOOTER
+    h = P_HEADER + 8 + ROW * 15 + P_HINT_ROW + P_FOOTER
     c = Canvas(W, h, P_BG)
     hits = []
 
@@ -1615,6 +1655,16 @@ def render_panel(cfg, res, font, measured=None):
     y = P_HEADER + 8
 
     toggle(y, 'enabled', u'Тепловая карта включена')
+    y += ROW
+
+    c.text(font, PAD, mid(y, y + ROW), u'Карта основной цели', P_TEXT)
+    for i, (mode, label) in enumerate(RENDER_MODES):
+        x = W - PAD - 196 + i * 67
+        r = (x, y + 3, x + 62, y + ROW - 3)
+        active = cfg.get('render_mode', '2d') == mode
+        c.box(r, P_ON if active else P_BOX, P_EDGE)
+        c.text(font, x + (62 - width(label)) // 2, mid(y, y + ROW), label, P_TEXT)
+        hits.append((r, ('render_mode', mode)))
     y += ROW
 
     # quality slider: speed ← → quality
@@ -1788,7 +1838,10 @@ class Panel(object):
 
     def _draw(self):
         owner = self.owner
-        png, w, h, self.hits = render_panel(owner.cfg, owner.res, self.font(), owner.measured)
+        cfg = owner.cfg
+        if owner.in_battle:
+            cfg = dict(cfg, render_mode=owner._render_mode())
+        png, w, h, self.hits = render_panel(cfg, owner.res, self.font(), owner.measured)
         self.counter += 1
         name = 'hm_panel_%d_%d.png' % (os.getpid(), self.counter)
         with open(os.path.join(owner.cache_dir, name), 'wb') as f:
@@ -1920,6 +1973,8 @@ class Panel(object):
             changes = self._slider_changes(x)
             if self.drag_cb is None:
                 self.drag_cb = BigWorld.callback(0.0, self._drag_step)
+        elif kind == 'render_mode':
+            changes = {'render_mode': action[1]}
         elif kind == 'cycle_xray':
             cur = cfg.get('xray', 'off')
             try:
@@ -2151,7 +2206,7 @@ class SecondaryOverlay(object):
         ux, uy, uz = view.up
         fx, fy, fz = view.fwd
         tan_x, tan_y = view.tan_x, view.tan_y
-        gun_x, gun_y, gun_z = gun
+        shot_origin = Math.Vector3(*gun)
         margin = max(0.0, float(owner.cfg['margin'])) * 100.0
         lo, hi = 100.0 - margin, 100.0 + margin
         shell = rules.shell
@@ -2224,33 +2279,9 @@ class SecondaryOverlay(object):
                         code = MISS
                     else:
                         hx, hy, hz = sx + dx * d0, sy + dy * d0, sz + dz * d0
-                        qx, qy, qz = hx - gun_x, hy - gun_y, hz - gun_z
-                        ql = sqrt(qx * qx + qy * qy + qz * qz)
-                        code = None
-                        if ql > 0.01:
-                            qx /= ql
-                            qy /= ql
-                            qz /= ql
-                            if he_result is not None or dx * qx + dy * qy + dz * qz < PARALLAX_COS:
-                                a = V3(hx - qx * TRACE_BACK, hy - qy * TRACE_BACK,
-                                       hz - qz * TRACE_BACK)
-                                b = V3(hx + qx * TRACE_FORWARD, hy + qy * TRACE_FORWARD,
-                                       hz + qz * TRACE_FORWARD)
-                                if drift is not None:
-                                    a, b = drift.applyPoint(a), drift.applyPoint(b)
-                                if he_result is not None:
-                                    details = target.collideSegmentExt(a, b)
-                                    code = NO_PEN
-                                    if details:
-                                        code = HE_CODES.get(int(he_result(
-                                            details, full_pp, shell, min_pp, max_pp, target)),
-                                            NO_PEN)
-                                else:
-                                    shot_hits = collide(a, b)
-                                    if shot_hits:
-                                        hits = shot_hits
-                        if code is None:
-                            code = shot_code(hits, mats, get_mat, full_pp, rules, lo, hi)
+                        code = _shot_at(target, collide, shot_origin, hx, hy, hz, drift,
+                                        he_result, min_pp, max_pp, mats, get_mat,
+                                        full_pp, rules, lo, hi, None)
                         if hidden:
                             code |= covered_code
                     codes[row + i] = code
@@ -4447,7 +4478,7 @@ class Heatmap(object):
         self.last_look = None     # (target id, time, scene) when the next pass was last chosen
         self.mark_comp = None     # the picture of the mark
         self._mark_tex = None
-        self.projector = None     # experimental 3D projection, opted into for one battle
+        self.projector = None     # 3D or auto controller, only during a battle
         self.mark_uv = None       # where the mark is in the target's box: shares of it, from
                                   # the left and from the top
         self.mark_disp = 0.0      # the dispersion angle the mark was found for
@@ -4700,6 +4731,22 @@ class Heatmap(object):
         pal = self.palette
         return [b''.join([pal[c] for c in codes[j * gw:(j + 1) * gw]]) for j in xrange(gh)]
 
+    def _projection_colours(self):
+        """One grid drives both decals and a translucent, unlit screen tint.
+        Leave the user's other overlays and custom colours alone."""
+        p = self.projector
+        try:
+            boost = min(1.0, max(0.0, float(self.cfg['projection_boost'])))
+        except (ValueError, TypeError):
+            boost = DEFAULTS['projection_boost']
+        p.colours = self.palette[:]
+        if p.colours[RICOCHET][:3] == b'\x88\x00\x00':
+            p.colours[RICOCHET] = b'\xff\x20\x48' + p.colours[RICOCHET][3:]
+        p.tint = None
+        if boost:
+            p.tint = [rgba[:3] + chr(int(ord(rgba[3]) * boost + .5)) for rgba in p.colours]
+            p.tint[SEAM] = p.colours[SEAM]
+
     def _component(self, tex):
         c = self.comp
         if c is not None:
@@ -4751,7 +4798,8 @@ class Heatmap(object):
         x = box[0] + (left - then[0]) * kx
         y = box[3] + (top - then[3]) * ky
         sw, sh = GUI.screenResolution()[:2]
-        if self.projector is None:
+        if self.projector is None or (c is not None and
+                                      (self.projector.flat or self.projector.tint is not None)):
             c.position = (x, y, 1.0)
             c.width, c.height = w * kx * 0.5 * sw, h * ky * 0.5 * sh
             c.visible = True
@@ -4872,7 +4920,9 @@ class Heatmap(object):
                 del walls[eid]
         result = {}
         for eid, item in scan.items():
-            if eid == primary_id:
+            # A fully covered primary has no heatmap. Keep its silhouette
+            # eligible until any part of the coloured map is visible again.
+            if eid == primary_id and (self.pic is not None or self.last_key is None):
                 continue
             entity, view = item[0], item[3]
             # skip allies: xray is for enemies only
@@ -5012,11 +5062,32 @@ class Heatmap(object):
         return math.sqrt(dx * dx + dy * dy), math.sqrt(mx * mx + my * my)
 
     def _behind_wall(self, eid, entity, view, now):
-        """Whether the static scene hides the vehicle's middle, looked at again after
-        WALL_PERIOD."""
+        """Check cheap visibility probes only once per WALL_PERIOD. A hidden centre
+        is inconclusive when the turret or a side is visible above a low wall."""
         wall = self._walls.get(eid)
         if wall is None or not 0.0 <= now - wall[0] < WALL_PERIOD:
-            wall = self._walls[eid] = (now, _is_behind_wall(entity, view))
+            blocked = _is_behind_wall(entity, view)
+            if blocked:
+                try:
+                    space = BigWorld.player().spaceID
+                    origin = Math.Vector3(*view.pos)
+                    corners = self._corners(entity)
+                    # Box corners are ordered by x, y, z. Use points inside
+                    # the turret top and hull shoulders, not empty box edges.
+                    for part, side, height in ((2, .5, .76), (1, .2, .72), (1, .8, .72)):
+                        offset = 8 * part
+                        if len(corners) < offset + 8:
+                            continue
+                        lo, z, y, x = [corners[offset + k] for k in (0, 1, 2, 4)]
+                        sample = Math.Vector3(*[lo[k] + (x[k] - lo[k]) * side +
+                                               (y[k] - lo[k]) * height +
+                                               (z[k] - lo[k]) * .5 for k in xrange(3)])
+                        if BigWorld.collideSegment(space, origin, sample, SCENE_FLAGS) is None:
+                            blocked = False
+                            break
+                except Exception:
+                    pass
+            wall = self._walls[eid] = (now, blocked)
         return wall[1]
 
     def _corners(self, entity):
@@ -5248,10 +5319,14 @@ class Heatmap(object):
             t = (boost - 1.0) / (FOCUS_MAX_BOOST - 1.0)   # 0..1
             grid_w = max(grid_w, int(grid_w + (ideal_w - grid_w) * t))
             grid_h = max(grid_h, int(grid_h + (ideal_h - grid_h) * t))
-        if self.projector is not None:
+        if self.projector is not None and not self.projector.flat:
             # Every sample needs the actual part and depth. Limit the prototype's
             # worst-case work independently of the 2D focus boost.
             grid_w, grid_h = min(128, grid_w), min(96, grid_h)
+        # Distant targets otherwise get as few as 9x6 cells. Still respect
+        # the fast pass budget and explicit pixel-size overrides in both modes.
+        if self.cfg['min_cell_px'] is None:
+            min_cell = min(min_cell, max(.35, w_px / 40., h_px / 28.))
         finest = max(min_cell, w_px / grid_w, h_px / grid_h)
         budget = self._fast_cells() * REFINE_STEP ** level
         cell = max(finest, math.sqrt(w_px * h_px / budget))
@@ -5362,7 +5437,7 @@ class Heatmap(object):
         ux, uy, uz = view.up
         fx, fy, fz = view.fwd
         tan_x, tan_y = view.tan_x, view.tan_y
-        gun_x, gun_y, gun_z = gun
+        shot_origin = Math.Vector3(*gun)
         margin = max(0.0, float(self.cfg['margin'])) * 100.0
         lo, hi = 100.0 - margin, 100.0 + margin
         shell = rules.shell
@@ -5398,7 +5473,7 @@ class Heatmap(object):
         frames, hit_cells = 1, 0
         work, slice_start = 0.0, clock()
         surface = None
-        if self.projector is not None:
+        if self.projector is not None and not self.projector.flat:
             try:
                 surface = self.projector.begin(target, view, cw * tan_x)
                 covered_code = None   # only project the visible surface
@@ -5524,8 +5599,9 @@ class Heatmap(object):
                     camera_part = hits[0][3]
                 # cover first: a cell hidden and not drawn needs no shell
                 clipped = overlap and overlap.blocked(i, j, dx, dy, dz, t0 + d0)
-                if surface is not None and camera_part not in surface.samples:
-                    clipped = True    # no sticker geometry for the tracks
+                if (surface is not None and camera_part not in surface.samples
+                        and self.projector.tint is None):
+                    clipped = True    # decals alone cannot cover track geometry
                 hidden = False
                 if cover and not clipped:
                     seen = t0 + d0 - COVER_GAP    # meters from the camera
@@ -5556,39 +5632,9 @@ class Heatmap(object):
                 else:
                     # the point the camera sees, and the shot from the gun to it
                     hx, hy, hz = sx + dx * d0, sy + dy * d0, sz + dz * d0
-                    qx, qy, qz = hx - gun_x, hy - gun_y, hz - gun_z
-                    ql = sqrt(qx * qx + qy * qy + qz * qz)
-                    code = None
-                    if ql > 0.01:
-                        qx /= ql
-                        qy /= ql
-                        qz /= ql
-                        if he_result is not None or dx * qx + dy * qy + dz * qz < PARALLAX_COS:
-                            a = V3(hx - qx * TRACE_BACK, hy - qy * TRACE_BACK,
-                                   hz - qz * TRACE_BACK)
-                            b = V3(hx + qx * TRACE_FORWARD, hy + qy * TRACE_FORWARD,
-                                   hz + qz * TRACE_FORWARD)
-                            if drift is not None:
-                                a, b = drift.applyPoint(a), drift.applyPoint(b)
-                            if he_result is not None:
-                                details = target.collideSegmentExt(a, b)
-                                code = NO_PEN
-                                if details:
-                                    code = HE_CODES.get(int(he_result(
-                                        details, full_pp, shell, min_pp, max_pp, target)), NO_PEN)
-                            else:
-                                shot_hits = collide(a, b)
-                                if shot_hits:
-                                    hits = shot_hits
-                    if code is None:
-                        # ---- per-plate cache: quantised hit signature -> shot code ----
-                        hk = tuple((h[3], h[2], int(h[1] * 40)) for h in hits)
-                        cached = plate_cache.get(hk)
-                        if cached is not None:
-                            code = cached
-                        else:
-                            code = shot_code(hits, mats, get_mat, full_pp, rules, lo, hi)
-                            plate_cache[hk] = code
+                    code = _shot_at(target, collide, shot_origin, hx, hy, hz, drift,
+                                    he_result, min_pp, max_pp, mats, get_mat,
+                                    full_pp, rules, lo, hi, plate_cache)
                     if hidden:
                         code |= covered_code
                 codes[idx] = code
@@ -5644,26 +5690,23 @@ class Heatmap(object):
                     frames += 1
         # the picture, encoded a slice at a time like the rays
         png = None
+        screen_palette = self.palette
         if surface is not None:
             images = {}
+            screen_palette = self.projector.tint
             try:
-                for _ in surface.textures(codes, self.palette, png_rgba, images):
+                for _ in surface.textures(codes, self.projector.colours, png_rgba, images, gw):
                     if clock() >= self.deadline:
                         work += clock() - slice_start
                         yield
                         slice_start = clock()
                         frames += 1
-                if images:
-                    self.projector.show(target, images)
-                    self._map_written = True
-                else:
-                    self.projector.clear()
             except Exception:
                 self._projection_failed()
                 return
-        if self.projector is None and self._needs_png(codes, gw, gh):
+        if screen_palette is not None and self._needs_png(codes, gw, gh):
             out = []
-            for _ in map_steps(codes, gw, gh, self.palette, out):
+            for _ in map_steps(codes, gw, gh, screen_palette, out):
                 if clock() > self.deadline:
                     work += clock() - slice_start
                     yield
@@ -5675,6 +5718,24 @@ class Heatmap(object):
                 yield
                 slice_start = clock()
                 frames += 1
+        if surface is not None:
+            # No yield between publishing the decals and their matching tint.
+            # A cancelled background texture load must never leave a new decal.
+            try:
+                if images:
+                    self.projector.show(target, images)
+                    self._map_written = True
+                else:
+                    self.projector.clear()
+            except Exception:
+                self._projection_failed()
+                return
+            if self.cfg['debug'] and (self.projector.updates % 60 == 1 or not images):
+                log('3D grid: %s %dx%d, green %d red %d ricochet %d grey %d, '
+                    'hidden %d, parts %s, tint %s' %
+                    (target.id, gw, gh, codes.count(chr(PEN)), codes.count(chr(NO_PEN)),
+                     codes.count(chr(RICOCHET)), codes.count(chr(NO_DAMAGE)), covered_cells,
+                     sorted(images), screen_palette is not None))
         self.grid = None
         if aim is not None:
             mark = self._marked(found[0], box, (left, top, cw, ch))
@@ -5808,6 +5869,18 @@ class Heatmap(object):
             else:
                 self._primary_seen = (target.id, corners, box, view)
                 self.cur_box = box
+                p = self.projector
+                if p is not None and p.auto and p.select(target.id, corners, view, now):
+                    # Preserve the last screen layer until the replacement is
+                    # ready, unless the cover checks below invalidate it first.
+                    p.clear()
+                    if p.tint is None:
+                        self._hide()
+                        self.pic = None
+                        self.probes.clear()
+                    self.job = self.pic_sig = self.last_key = None
+                    self.next_pass = now
+                    self.grid = self.mark_uv = None
                 if self.pic is not None and self.pic[0] == target.id and self._covered(target, view):
                     # the open armor of the map went behind cover: no old picture of it
                     self.pic = self.job = self.last_key = None
@@ -6163,6 +6236,7 @@ class Heatmap(object):
             self.projector.clear()
             # Keep the 2D adaptive budget independent of the trial with full raycasts.
             self.cost, self.cost_dirty = self.projector.previous_cost
+            self._walls.clear()
         self.projector = self.pic_sig = None
 
     def _projection_failed(self):
@@ -6172,21 +6246,34 @@ class Heatmap(object):
         self.next_pass = 0.0
         _notify('Heatmap: 3D unavailable, 2D')
 
-    def _toggle_projection(self):
-        self._drop()
-        self.pic_sig = None
+    def _render_mode(self):
         if self.projector is None:
+            return '2d'
+        return 'auto' if self.projector.auto else '3d'
+
+    def _set_render_mode(self, mode, announce=False):
+        self._drop()
+        self._end_projection()
+        self.next_pass = 0.0
+        if mode in ('3d', 'auto'):
             try:
                 from gui.mods import heatmap_3d
                 self.projector = heatmap_3d.Projector(log, (self.cost, self.cost_dirty))
+                self.projector.auto = mode == 'auto'
+                self._projection_colours()
+                self._walls.clear()
             except Exception:
                 self._projection_failed()
                 return
-        else:
-            self._end_projection()
-        mode = '3D' if self.projector is not None else '2D'
-        log('primary map: ' + mode)
-        _notify('Heatmap: ' + mode)
+        log('primary map: ' + mode.upper())
+        if announce:
+            _notify('Heatmap: ' + mode.upper())
+
+    def _toggle_projection(self):
+        # A temporary comparison. Only the menu changes the saved preference.
+        selected = 'auto' if self.cfg['render_mode'] == 'auto' else '3d'
+        self._set_render_mode('2d' if self.projector is not None else selected, True)
+        self.panel.redraw()
 
     def on_arena_state(self, is_battle, period):
         if self.projector is not None:
@@ -6207,7 +6294,10 @@ class Heatmap(object):
         self.last_key = self.pic_sig = None
         self.next_pass = 0.0
         self.report = 2     # the fast pass and the fine one after it
-        if self.projector is not None:
+        if self.in_battle and 'render_mode' in changes:
+            self._set_render_mode(cfg['render_mode'])
+        elif self.projector is not None:
+            self._projection_colours()
             self._drop()
         if not cfg['best_point']:
             self.grid = self.mark_uv = None
@@ -6284,6 +6374,8 @@ class Heatmap(object):
         log(self._resolution_text())
         self.palette = self._make_palette()
         self.in_battle = True
+        if self.cfg['render_mode'] != '2d':
+            self._set_render_mode(self.cfg['render_mode'])
         self.battle_start = BigWorld.time()
         self._bg_maps = 0
         self._bg_failed = False
