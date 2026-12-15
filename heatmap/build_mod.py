@@ -18,7 +18,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PY27 = r'C:\Python27\python.exe'
 GAME = r'E:\Tanki'
 MOD_ID = 'heatmap'
-SOURCES = ['mod_heatmap.py']
+SOURCES = ['mod_heatmap.py', 'heatmap_3d.py']
 
 META = """<root>
 	<id>%s</id>

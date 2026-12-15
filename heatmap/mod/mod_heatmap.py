@@ -108,7 +108,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.22.0'
+__version__ = '1.23.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -4447,6 +4447,7 @@ class Heatmap(object):
         self.last_look = None     # (target id, time, scene) when the next pass was last chosen
         self.mark_comp = None     # the picture of the mark
         self._mark_tex = None
+        self.projector = None     # experimental 3D projection, opted into for one battle
         self.mark_uv = None       # where the mark is in the target's box: shares of it, from
                                   # the left and from the top
         self.mark_disp = 0.0      # the dispersion angle the mark was found for
@@ -4740,7 +4741,7 @@ class Heatmap(object):
     def _place(self, box):
         """Put the picture where the target's box is now: it was made for the box of self.pic."""
         c = self.comp
-        if c is None or self.pic is None:
+        if self.pic is None or (c is None and self.projector is None):
             return
         _, (left, top, w, h), then, mark = self.pic
         tw, th = then[2] - then[0], then[3] - then[1]
@@ -4750,9 +4751,12 @@ class Heatmap(object):
         x = box[0] + (left - then[0]) * kx
         y = box[3] + (top - then[3]) * ky
         sw, sh = GUI.screenResolution()[:2]
-        c.position = (x, y, 1.0)
-        c.width, c.height = w * kx * 0.5 * sw, h * ky * 0.5 * sh
-        c.visible = True
+        if self.projector is None:
+            c.position = (x, y, 1.0)
+            c.width, c.height = w * kx * 0.5 * sw, h * ky * 0.5 * sh
+            c.visible = True
+        elif c is not None:
+            c.visible = False
         if mark is None:
             self._hide_mark()
         else:
@@ -4798,6 +4802,10 @@ class Heatmap(object):
             self.mark_comp.visible = False
 
     def _hide(self):
+        if self.projector is not None and self.projector.target_id is not None:
+            self.projector.clear()
+            self.last_key = self.pic = None
+            self.next_pass = 0.0
         if self.comp is not None:
             self.comp.visible = False
         self._hide_mark()
@@ -5240,6 +5248,10 @@ class Heatmap(object):
             t = (boost - 1.0) / (FOCUS_MAX_BOOST - 1.0)   # 0..1
             grid_w = max(grid_w, int(grid_w + (ideal_w - grid_w) * t))
             grid_h = max(grid_h, int(grid_h + (ideal_h - grid_h) * t))
+        if self.projector is not None:
+            # Every sample needs the actual part and depth. Limit the prototype's
+            # worst-case work independently of the 2D focus boost.
+            grid_w, grid_h = min(128, grid_w), min(96, grid_h)
         finest = max(min_cell, w_px / grid_w, h_px / grid_h)
         budget = self._fast_cells() * REFINE_STEP ** level
         cell = max(finest, math.sqrt(w_px * h_px / budget))
@@ -5385,6 +5397,14 @@ class Heatmap(object):
         drift = None
         frames, hit_cells = 1, 0
         work, slice_start = 0.0, clock()
+        surface = None
+        if self.projector is not None:
+            try:
+                surface = self.projector.begin(target, view, cw * tan_x)
+                covered_code = None   # only project the visible surface
+            except Exception:
+                self._projection_failed()
+                return
 
         # spiral order: cast from the center of the grid outward so the aiming area is
         # always fresh even when a fine pass is interrupted
@@ -5399,8 +5419,8 @@ class Heatmap(object):
                 # no part of the target there: the ray would miss
                 fill, nbr = True, MISS
                 outside_cells += 1
-            elif overlap and overlap.contains(i, j):
-                # Interpolation could bridge right across a thin foreground part.
+            elif surface is not None or (overlap and overlap.contains(i, j)):
+                # Interpolation cannot recover a part index, depth or a foreground edge.
                 fill = False
             else:
                 # ---- adaptive grid: skip the raycast when enough computed neighbours agree ----
@@ -5500,8 +5520,12 @@ class Heatmap(object):
                 hit_cells += 1
                 hit_mask[idx] = 1
                 d0 = hits[0][0]
+                if surface is not None:
+                    camera_part = hits[0][3]
                 # cover first: a cell hidden and not drawn needs no shell
                 clipped = overlap and overlap.blocked(i, j, dx, dy, dz, t0 + d0)
+                if surface is not None and camera_part not in surface.samples:
+                    clipped = True    # no sticker geometry for the tracks
                 hidden = False
                 if cover and not clipped:
                     seen = t0 + d0 - COVER_GAP    # meters from the camera
@@ -5568,6 +5592,8 @@ class Heatmap(object):
                     if hidden:
                         code |= covered_code
                 codes[idx] = code
+                if surface is not None and MISS < code < COVERED:
+                    surface.hit(camera_part, idx, nx, ny, (t0 + d0) * k)
                 if cover and not hidden and _GRAD_CAT[code] in (PEN, MARGINAL):
                     open_points.append(base_inv.applyPoint(
                         V3(sx + dx * d0, sy + dy * d0, sz + dz * d0)))
@@ -5618,7 +5644,24 @@ class Heatmap(object):
                     frames += 1
         # the picture, encoded a slice at a time like the rays
         png = None
-        if self._needs_png(codes, gw, gh):
+        if surface is not None:
+            images = {}
+            try:
+                for _ in surface.textures(codes, self.palette, png_rgba, images):
+                    if clock() >= self.deadline:
+                        work += clock() - slice_start
+                        yield
+                        slice_start = clock()
+                        frames += 1
+                if images:
+                    self.projector.show(target, images)
+                    self._map_written = True
+                else:
+                    self.projector.clear()
+            except Exception:
+                self._projection_failed()
+                return
+        if self.projector is None and self._needs_png(codes, gw, gh):
             out = []
             for _ in map_steps(codes, gw, gh, self.palette, out):
                 if clock() > self.deadline:
@@ -6115,6 +6158,43 @@ class Heatmap(object):
 
     # ---- events ----
 
+    def _end_projection(self):
+        if self.projector is not None:
+            self.projector.clear()
+            # Keep the 2D adaptive budget independent of the trial with full raycasts.
+            self.cost, self.cost_dirty = self.projector.previous_cost
+        self.projector = self.pic_sig = None
+
+    def _projection_failed(self):
+        log('3D map unavailable, back to 2D', traceback.format_exc())
+        self._end_projection()
+        self._drop()
+        self.next_pass = 0.0
+        _notify('Heatmap: 3D unavailable, 2D')
+
+    def _toggle_projection(self):
+        self._drop()
+        self.pic_sig = None
+        if self.projector is None:
+            try:
+                from gui.mods import heatmap_3d
+                self.projector = heatmap_3d.Projector(log, (self.cost, self.cost_dirty))
+            except Exception:
+                self._projection_failed()
+                return
+        else:
+            self._end_projection()
+        mode = '3D' if self.projector is not None else '2D'
+        log('primary map: ' + mode)
+        _notify('Heatmap: ' + mode)
+
+    def on_arena_state(self, is_battle, period):
+        if self.projector is not None:
+            from constants import ARENA_PERIOD
+            if period == ARENA_PERIOD.AFTERBATTLE:
+                self._drop()
+                self._end_projection()
+
     def apply_settings(self, changes):
         """Settings changed by a hotkey or in the panel: store them and draw with them at once."""
         cfg = self.cfg
@@ -6127,6 +6207,8 @@ class Heatmap(object):
         self.last_key = self.pic_sig = None
         self.next_pass = 0.0
         self.report = 2     # the fast pass and the fine one after it
+        if self.projector is not None:
+            self._drop()
         if not cfg['best_point']:
             self.grid = self.mark_uv = None
             if self.pic is not None:
@@ -6152,13 +6234,18 @@ class Heatmap(object):
         self.panel.redraw()
 
     def on_key(self, event):
-        """Ctrl+Shift+H in battle: heatmap on / off. Ctrl+Shift+G in the hangar or in battle:
+        """Ctrl+Shift+H in battle: heatmap on / off. Ctrl+Shift+J: primary 3D projection.
+        Ctrl+Shift+G in the hangar or in battle:
         the settings panel, which then takes its mouse clicks and Esc.
         Returns True if the event was taken."""
         if (event.isKeyDown() and event.isCtrlDown() and event.isShiftDown()
-                and event.key in (Keys.KEY_H, Keys.KEY_G) and not _is_repeat(event)):
+                and event.key in (Keys.KEY_H, Keys.KEY_G, getattr(Keys, 'KEY_J', -1))
+                and not _is_repeat(event)):
             player = BigWorld.player()
             in_battle = isinstance(player, PlayerAvatar)
+            if event.key == getattr(Keys, 'KEY_J', -1) and in_battle and self.in_battle:
+                self._toggle_projection()
+                return True
             if event.key == Keys.KEY_H and in_battle:
                 self.apply_settings({'enabled': not self.cfg['enabled']})
                 state = 'ON' if self.cfg['enabled'] else 'OFF'
@@ -6227,6 +6314,8 @@ class Heatmap(object):
 
     def on_battle_end(self):
         self.in_battle = False
+        if self.projector is not None:
+            self._end_projection()
         if self.cfg.get('debug') and self.sil_notes:
             log('silhouette in the passes of the battle: %s' % ', '.join(
                 '%s %d' % (k, v) for k, v in sorted(self.sil_notes.items(), key=lambda kv: -kv[1])))
@@ -6414,6 +6503,8 @@ def init():
         _hook_hangar()
         g_playerEvents.onAvatarReady += g_heatmap.on_avatar_ready
         g_playerEvents.onAvatarBecomeNonPlayer += g_heatmap.on_battle_end
+        if hasattr(g_playerEvents, 'onArenaStateChange'):
+            g_playerEvents.onArenaStateChange += g_heatmap.on_arena_state
     except Exception:
         log('init failed', traceback.format_exc())
 
