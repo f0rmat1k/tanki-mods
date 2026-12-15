@@ -46,6 +46,28 @@ gun_color = bytes(bytearray(hm.XRAY_GUN_COLOR))
 check(gun_color != xr_color and any(gun_color in r for r in xr_rows),
       'the exposed barrel has its own xray colour')
 
+# No repeated rays when the projected parts still match. A turret turn must
+# refresh the silhouette even if the chassis stays put.
+def start_current():
+    v = hm.View()
+    corners = hm.target_corners(enemy4)
+    xr_ov.start(enemy4, hm.XRAY_FOCUS_CELLS, v.box(corners), corners, v, g.res[3])
+
+
+for _ in xrange(400):
+    if xr_ov.job is None:
+        break
+    frames(1)
+check(xr_ov.job is None, 'the current xray pass finished')
+xr_ov.cast_time = STATE.time
+start_current()
+check(xr_ov.job is None, 'unchanged xray skips the entire cast')
+enemy4.turret_yaw = 0.
+start_current()
+check(xr_ov.job is not None, 'turning the barrel invalidates the xray')
+frames(300)
+check(xr_ov.pic_sig[2] != xr_rows, 'a new xray is published after a turn')
+
 # the primary target should NOT have an xray overlay (it has the heatmap)
 check(enemy.id not in g.xrays, 'primary target has no xray (heatmap instead)')
 # move enemy out from behind the wall: xray overlay goes away

@@ -108,7 +108,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.21.0'
+__version__ = '1.22.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -172,7 +172,7 @@ DEFAULTS = {
     'spot_light_x': 0,        # where the light is: pixels right of the middle of the screen ...
     'spot_light_y': 150,      # ... and up from its bottom, on a screen 1080 lines high
     '_camo': {},              # concealment of your vehicles from the hangar: measured, not set
-    'native': False,          # opt in only while investigating crashes on battle exit
+    'async_maps': True,       # let BigWorld preload the texture before GUI.Simple binds it
     'maps_dds': False,        # the maps and the compass as uncompressed DDS, not PNG: the
                               # antivirus does not hold up every new picture (some 2 ms each).
                               # Off since 1.18.0: the game crashed loading the hangar after the
@@ -192,7 +192,7 @@ GRID_ASPECT = 0.75            # grid_h over grid_w
 OLD_QUALITY = {'low': 15, 'medium': 30, 'high': 50, 'ultra': 60, 'max': 75}
 # settings of earlier versions that are gone
 GONE_KEYS = ('smooth', 'refresh_period', 'balance', 'resolution', 'speed', 'spot_light',
-             'dds_maps')       # dds_maps: on by default in 1.15-1.17, now maps_dds, off
+             'native', 'dds_maps')  # dds_maps: on by default in 1.15-1.17, now maps_dds, off
 TUNING_KEYS = ('grid_w', 'grid_h', 'min_cell_px', 'slice_ms', 'updates_per_sec')
 # (lowest, highest) a setting may be, whatever the file says
 TUNING_LIMITS = ((4, 512), (4, 512), (1.0, 64.0), (0.05, 50.0), (1.0, 30.0))
@@ -1430,19 +1430,6 @@ def _pose(matrix):
     return p.x, p.y, p.z, matrix.yaw, matrix.pitch, matrix.roll
 
 
-def _affine(matrix):
-    """(origin xyz, X xyz, Y xyz, Z xyz) of a matrix: where it takes the point 0 and the unit
-    axes, for moving points in C as Matrix.applyPoint does."""
-    V3 = Math.Vector3
-    o = matrix.applyPoint(V3(0.0, 0.0, 0.0))
-    out = [o.x, o.y, o.z]
-    for axis in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)):
-        p = matrix.applyPoint(V3(*axis))
-        out += [p.x - o.x, p.y - o.y, p.z - o.z]
-    return tuple(out)
-
-
-
 # ---- settings panel ----
 
 # the caption font: a font.bin baked by penmap/make_font.py. build_mod.py packs it with the mod;
@@ -2046,12 +2033,8 @@ class SecondaryOverlay(object):
             self.pic = None
             self._hide()
             return
-        sig = (gw, gh, bytes(codes))
-        if sig != self.pic_sig or self.comp is None:
-            if png is None:
-                png = map_from_codes(codes, gw, gh, self.owner.palette)
-            self.owner._display_map(self, 's', png, 3)
-            self.pic_sig = sig
+        if png is not None:
+            self.pic_sig = (gw, gh, bytes(codes))
         self.pic = (target.id, rect, box)
         self._place(self.cur_box or box)
 
@@ -2305,6 +2288,8 @@ class SecondaryOverlay(object):
                 if time.clock() > self.deadline:
                     yield
             png = out[0]
+            for _ in owner._display_map(self, 's', png, 3):
+                yield
         self._publish(target, codes, gw, gh, (left, top, gw * cw, gh * ch), box, png)
         self.last_key = done
 
@@ -2327,6 +2312,8 @@ class XrayOverlay(object):
         self.files = []
         self.next_pass = 0.0
         self.job = None           # generator of the silhouette being cast
+        self.shape = None         # projected part corners of the last finished cast
+        self.cast_time = 0.0
         self.deadline = 0.0
         self.cur_box = None       # the target's box this frame
 
@@ -2369,9 +2356,23 @@ class XrayOverlay(object):
         cw, ch = cell * 2.0 / sw, cell * 2.0 / sh
         left = (x0 + x1) * 0.5 - gw * cw * 0.5
         top = (y0 + y1) * 0.5 + gh * ch * 0.5
-        self.job = self._cast(target, view, (gw, gh, left, top, cw, ch), box, corners)
+        grid = (gw, gh, left, top, cw, ch)
+        shape = []
+        for corner in corners:
+            p = view.point(corner)
+            if p is None:
+                return
+            shape.extend(((p[0] - left) / cw, (top - p[1]) / ch))
+        # Position is updated every frame. Reuse an unchanged silhouette until a part
+        # has moved a fraction of a cell, the resolution changes, or the safety refresh.
+        if (self.pic is not None and self.pic_sig[:2] == (gw, gh)
+                and self.shape is not None and len(self.shape) == len(shape)
+                and 0.0 <= BigWorld.time() - self.cast_time < 2.0
+                and all(abs(x - y) < 0.2 for x, y in zip(shape, self.shape))):
+            return
+        self.job = self._cast(target, view, grid, box, corners, shape)
 
-    def _cast(self, target, view, grid, box, corners):
+    def _cast(self, target, view, grid, box, corners, shape):
         gw, gh, left, top, cw, ch = grid
         foot = Footprint(view, corners, grid)
         center_x, center_y, center_z = foot.center
@@ -2450,8 +2451,11 @@ class XrayOverlay(object):
 
         sig = (gw, gh, rows)
         if sig != self.pic_sig or self.comp is None:
-            self.owner._display_map(self, 'xr', map_rgba(gw, gh, rows), 2)
+            for _ in self.owner._display_map(self, 'xr', map_rgba(gw, gh, rows), 2):
+                yield
             self.pic_sig = sig
+        self.shape = shape
+        self.cast_time = BigWorld.time()
         rect = (left, top, gw * cw, gh * ch)
         self.pic = (target.id, rect, box)
         self._place(self.cur_box or box)
@@ -2913,10 +2917,9 @@ class ThreatMarks(object):
             self._work(player, me, enemies, shown, now, budget)
         return bool(shown)
 
-    @staticmethod
-    def _top(entity):
+    def _top(self, entity):
         """Meters from the vehicle's position up to the top of its parts."""
-        return max(1.0, max(c[1] for c in target_corners(entity)) - entity.position.y)
+        return max(1.0, max(c[1] for c in self.owner._corners(entity)) - entity.position.y)
 
     def _place(self, eid, level, clip, at):
         """The "!" of `level` and the number of `clip`, side by side and together centered,
@@ -2995,12 +2998,11 @@ class ThreatMarks(object):
                               BigWorld.time())
 
     def _start(self, player, me, enemy, now):
-        corners = target_corners(me)
+        corners = self.owner._corners(me)
         gun = _gun_point(enemy)
         key = (gun, corners)
         try:
-            self.tops[enemy.id] = max(1.0, max(c[1] for c in target_corners(enemy))
-                                      - enemy.position.y)
+            self.tops[enemy.id] = self._top(enemy)
         except Exception:
             pass
         f = self.found.get(enemy.id)
@@ -3303,7 +3305,7 @@ class OwnFront(object):
             if not getattr(me, 'isStarted', True) or not me.isAlive():
                 self._reset()
                 return False
-            corners = target_corners(me)
+            corners = self.owner._corners(me)
         except Exception:
             return False
         key = (_gun_point(me), corners)
@@ -4105,10 +4107,7 @@ class SpotLight(object):
                         segments.append((x - lw * 0.5, min(y, ty), lw, abs(y - ty) + lw * 0.5))
         if segments:
             rgb = count_rgb(count)
-            tex = self._picture(self.count_tex, ('line', rgb),
-                                'hm_line_%d_%d.png' % (COUNT_RGB.index(rgb), os.getpid()),
-                                lambda: (png_rgba(4, 4, [struct.pack('4B', *(rgb + (230,))) * 4] * 4),
-                                         4, 4))[0]
+            tex = self._line_texture(rgb)
             while len(self.line_comps) < len(segments):
                 self.line_comps.append(ThreatMarks._new_comp(tex))
             for c, (x, top, w, h) in zip(self.line_comps, segments):
@@ -4196,7 +4195,7 @@ class SpotLight(object):
         enemy's parts (tracks, hull, turret, gun) past terrain, buildings and other vehicles:
         it can be shot at and hit now (the gun's angles and the shell's drop left aside).
         The other vehicles' collision models are asked for here and not kept (_occluders)."""
-        corners = target_corners(enemy)
+        corners = self.owner._corners(enemy)
         n = float(len(corners))
         center = tuple(sum(c[k] for c in corners) / n for k in xrange(3))
         radius = math.sqrt(max(sum((c[k] - center[k]) ** 2 for k in xrange(3))
@@ -4348,18 +4347,31 @@ class SpotLight(object):
         c.position = (x / sw * 2.0 - 1.0, 1.0 - (bottom - h) / sh * 2.0, LIGHT_Z)
         c.visible = True
 
+    def _line_texture(self, rgb):
+        return self._picture(
+            self.count_tex, ('line', rgb), 'hm_line_%d_%d.png' % (COUNT_RGB.index(rgb), os.getpid()),
+            lambda: (png_rgba(4, 4, [struct.pack('4B', *(rgb + (230,))) * 4] * 4), 4, 4))[0]
+
+    def _number_texture(self, count, k):
+        return self._picture(
+            self.count_tex, count, 'hm_count_%d_%d.png' % (count, os.getpid()),
+            lambda: number_png(str(count), max(10, int(round(COUNT_HEIGHT * k))), count_rgb(count)))
+
+    def _arrow_texture(self, side, rgb, ch):
+        return self._picture(
+            self.arrow_tex, (side, rgb), 'hm_arrow_%s_%d_%d.png' % (side, COUNT_RGB.index(rgb),
+                                                                    os.getpid()),
+            lambda: arrow_png(ch, rgb, side))
+
     def _show_count(self, count, middle, bottom, sw, sh, k, side=None):
         """The number of the enemies in the line of fire, its middle at pixel column `middle`
         and its bottom at pixel row `bottom`, coloured by count_rgb; and an arrow to `side`
         beside it, in its colour, if side is set."""
-        ctex, cw, ch = self._picture(
-            self.count_tex, count, 'hm_count_%d_%d.png' % (count, os.getpid()),
-            lambda: number_png(str(count), max(10, int(round(COUNT_HEIGHT * k))),
-                               count_rgb(count)))
+        ctex, cw, ch = self._number_texture(count, k)
         n = self.count_comp
         if n is None:
             n = self.count_comp = ThreatMarks._new_comp(ctex)
-        else:
+        elif n.textureName != ctex:
             n.textureName = ctex
         n.width, n.height = cw, ch
         n.position = ((middle - cw * 0.5) / sw * 2.0 - 1.0, 1.0 - (bottom - ch) / sh * 2.0,
@@ -4372,13 +4384,10 @@ class SpotLight(object):
                 a.visible = False
             return
         rgb = count_rgb(count)
-        atex, aw, ah = self._picture(
-            self.arrow_tex, (side, rgb), 'hm_arrow_%s_%d_%d.png' % (side, COUNT_RGB.index(rgb),
-                                                                    os.getpid()),
-            lambda: arrow_png(ch, rgb, side))
+        atex, aw, ah = self._arrow_texture(side, rgb, ch)
         if a is None:
             a = self.arrow_comp = ThreatMarks._new_comp(atex)
-        else:
+        elif a.textureName != atex:
             a.textureName = atex
         a.width, a.height = aw, ah
         gap = ARROW_GAP * k
@@ -4389,6 +4398,23 @@ class SpotLight(object):
 
 
 # ---- the mod ----
+
+TEXTURE_WAIT = 0.12       # seconds before giving up on a background load
+TEXTURE_LIMIT = 4         # bound outstanding requests even while changing targets rapidly
+
+
+class TextureRequest(object):
+    """Only the loader sees the callback. No reference to a vehicle, GUI or battle.
+    Keep the resource list alive until the game thread binds the texture."""
+
+    def __init__(self):
+        self.done = self.retired = False
+        self.resources = None
+
+    def loaded(self, resources):
+        if not self.retired:
+            self.resources = resources
+        self.done = True
 
 class Heatmap(object):
     def __init__(self):
@@ -4401,6 +4427,11 @@ class Heatmap(object):
         self.cache_dir = (os.path.join(self.res_mods, 'mods', MOD_ID + '_cache')
                           if self.res_mods else None)
         self.files = []           # PNGs written and not yet removed, oldest first
+        self._loading = {}        # filename -> TextureRequest, including cancelled reads
+        self._bg_failed = False
+        self._bg_maps = 0
+        self._warmup = None
+        self._icons = []
         self.cache_ready = self._prepare_cache()
         self.comp = None
         self.counter = 0
@@ -4415,6 +4446,7 @@ class Heatmap(object):
                                   # finished pass
         self.last_look = None     # (target id, time, scene) when the next pass was last chosen
         self.mark_comp = None     # the picture of the mark
+        self._mark_tex = None
         self.mark_uv = None       # where the mark is in the target's box: shares of it, from
                                   # the left and from the top
         self.mark_disp = 0.0      # the dispersion angle the mark was found for
@@ -4427,7 +4459,6 @@ class Heatmap(object):
         self.pic_sig = None       # (w, h, rows) of the picture in the texture
         self.cur_box = None
         self.probes = CoverProbes()   # the open armor of the map on the screen, for cover
-        self.engine_times = None  # (calls, seconds) of the engine in the last C pass, by kind
         self.silhouette = None    # where the last pass found its target (Silhouette)
         self.sil_notes = {}       # what the silhouette did in the passes of the battle: count
         self.cover_drops = 0      # maps dropped because their target went behind cover
@@ -4467,6 +4498,7 @@ class Heatmap(object):
         self._primary_seen = None   # (id, corners, box, view) of the target this frame
         self._scan = {}             # targets on the screen, found once a frame (_on_screen)
         self._scan_no = -1
+        self._frame_corners = None
         self._walls = {}            # entity id -> (time, behind a wall?)
         self._rough = {}            # entity id -> (time, lo, hi): its box in its own frame
         self.prof = None            # debug: [since, frames, seconds per part, most a frame]
@@ -4475,7 +4507,6 @@ class Heatmap(object):
         self.battle_start = 0.0
         self.drums = {}             # enemy id -> Drum (None: no clip) for the battle
         self.spot = SpotLight(self)
-        self.native = Native(self)
         log('v%s loaded; cache=%s' % (__version__, self.cache_dir))
 
     # ---- files ----
@@ -4498,18 +4529,73 @@ class Heatmap(object):
 
     def _clean_cache(self):
         self.files = []
+        self._reap_loads()
         if not self.cache_dir or not os.path.isdir(self.cache_dir):
             return
         for f in os.listdir(self.cache_dir):
-            if f.startswith('hm_') and f.endswith(('.png', '.dds')):
+            if f not in self._loading and f.startswith('hm_') and f.endswith(('.png', '.dds')):
                 try:
                     os.remove(os.path.join(self.cache_dir, f))
                 except OSError:
                     pass
 
+    def _icon_textures(self):
+        """Only the fixed, frequently reused icons. Unattached components keep engine
+        textures resident across counter changes and repeated sightings until battle end."""
+        if self.cfg['fire_count']:
+            k = GUI.screenResolution()[1] / 1080.0
+            for count in (1, 2, 3, 4, 5):
+                tex, _, h = self.spot._number_texture(count, k)
+                yield tex
+                if count in (1, COUNT_MANY):
+                    rgb = count_rgb(count)
+                    yield self.spot._line_texture(rgb)
+                    for side in ('left', 'right'):
+                        yield self.spot._arrow_texture(side, rgb, h)[0]
+        if self.cfg['best_point']:
+            yield self._mark_texture()
+        if self.cfg['threat_marks']:
+            for level in THREAT_LEVELS:
+                yield self.threats._texture(level)
+        if self.cfg['clip_marks']:
+            for n in (3, 4, 2, 1, 5, 6):
+                for kind in ('drum', 'autoreload'):
+                    yield self.threats._clip_texture((kind, n, True))[0]
+
+    def _warm_icon(self):
+        try:
+            self._icons.append(GUI.Simple(next(self._warmup)))
+        except StopIteration:
+            self._warmup = None
+        except Exception:
+            self._warmup = None
+            log('icon warmup skipped', traceback.format_exc())
+
+    def _reap_loads(self):
+        """Only unlink abandoned pictures once the engine has finished reading them."""
+        for name, request in self._loading.items():
+            if request.retired and request.done:
+                del self._loading[name]
+                try:
+                    os.remove(os.path.join(self.cache_dir, name))
+                except OSError:
+                    pass
+
     def _display_map(self, overlay, prefix, png, keep):
-        """One sequence for all overlays: two vehicles must never overwrite or delete
-        each other's textures. Avoid stacking multiple texture loads in a single frame."""
+        """Preload a unique file without blocking a frame. Only the original job may
+        attach it, so switching targets, hiding and leaving battle cancel publication."""
+        loader = getattr(BigWorld, 'loadResourceListBG', None) if self.cfg['async_maps'] else None
+        if self._loading:
+            self._reap_loads()
+        until = time.clock() + TEXTURE_WAIT
+        while loader and not self._bg_failed and len(self._loading) >= TEXTURE_LIMIT:
+            if time.clock() >= until:
+                # All slots could be abandoned requests with no callback.
+                self._bg_failed = True
+                log('texture preload queue stalled, using direct loading')
+                break
+            yield
+            self._reap_loads()
         self._map_written = True
         started = time.clock()
         files = overlay.files
@@ -4517,18 +4603,48 @@ class Heatmap(object):
         name = 'hm_%s%d_%d%s' % (prefix, os.getpid(), self.counter, MAP_EXT[0])
         with open(os.path.join(self.cache_dir, name), 'wb') as f:
             f.write(png)
-        files.append(name)
-        # the texture before the current one may still be loading: remove the ones before it
-        while len(files) > keep:
-            try:
-                os.remove(os.path.join(self.cache_dir, files.pop(0)))
-            except OSError:
-                pass
         tex = '%s/%s' % (self.cache_vfs, name)
         try:
             ResMgr.purge(tex)
         except Exception:
             pass
+        if loader and not self._bg_failed:
+            request = TextureRequest()
+            self._loading[name] = request
+            try:
+                try:
+                    loader([tex], request.loaded)
+                except Exception:
+                    request.done = True
+                queued = time.clock()
+                while not request.done and time.clock() - queued < TEXTURE_WAIT:
+                    yield
+                # Exclude idle frames from the main-thread cost.
+                started += time.clock() - queued
+                if request.resources is None or getattr(request.resources, 'failedIDs', ()):
+                    if not self._bg_failed:
+                        log('texture preload unavailable or timed out, using direct loading')
+                    self._bg_failed = True
+                    if not request.done:
+                        # Do not bind or unlink a file the loader might still be reading.
+                        for _ in self._display_map(overlay, prefix, png, keep):
+                            yield
+                        return
+                else:
+                    self._bg_maps += 1
+                del self._loading[name]
+            finally:
+                # A cancelled generator must never retain an engine resource after battle.
+                if name in self._loading:
+                    request.retired = True
+                    request.resources = None
+        self._map_written = True
+        files.append(name)
+        while len(files) > keep:
+            try:
+                os.remove(os.path.join(self.cache_dir, files.pop(0)))
+            except OSError:
+                pass
         loading = time.clock()
         overlay._component(tex)
         done = time.clock()
@@ -4616,12 +4732,8 @@ class Heatmap(object):
             self.pic = None
             self._hide()
             return
-        sig = (gw, gh, bytes(codes), id(self.palette))
-        if sig != self.pic_sig or self.comp is None:
-            if png is None:
-                png = map_from_codes(codes, gw, gh, self.palette)
-            self._display_map(self, '', png, 3)
-            self.pic_sig = sig
+        if png is not None:
+            self.pic_sig = (gw, gh, bytes(codes), id(self.palette))
         self.pic = (target.id, rect, box, mark)
         self._place(self.cur_box or box)
 
@@ -4650,19 +4762,23 @@ class Heatmap(object):
                           box[3] + (mark[1] - then[3]) * ky + MARK_SIZE / sh, MARK_Z)
             m.visible = True
 
-    def _mark_component(self):
-        m = self.mark_comp
-        if m is None:
+    def _mark_texture(self):
+        if self._mark_tex is None:
             name = 'hm_mark_%d.png' % os.getpid()
             with open(os.path.join(self.cache_dir, name), 'wb') as f:
                 f.write(mark_png())
-            tex = '%s/%s' % (self.cache_vfs, name)
+            self._mark_tex = '%s/%s' % (self.cache_vfs, name)
             try:
-                ResMgr.purge(tex)
+                ResMgr.purge(self._mark_tex)
             except Exception:
                 pass
+        return self._mark_tex
+
+    def _mark_component(self):
+        m = self.mark_comp
+        if m is None:
             S = GUI.Simple
-            m = self.mark_comp = S('%s/%s' % (self.cache_vfs, name))
+            m = self.mark_comp = S(self._mark_texture())
             m.materialFX = S.eMaterialFX.BLEND
             m.widthMode = m.heightMode = S.eSizeMode.PIXEL
             m.horizontalPositionMode = m.verticalPositionMode = S.ePositionMode.CLIP
@@ -4895,6 +5011,17 @@ class Heatmap(object):
             wall = self._walls[eid] = (now, _is_behind_wall(entity, view))
         return wall[1]
 
+    def _corners(self, entity):
+        """One snapshot per vehicle per tick for maps, target selection, marks and count.
+        Only numeric tuples are shared, never a bound collision method or an engine node."""
+        cache = self._frame_corners
+        if cache is None:
+            return target_corners(entity)
+        eid = entity.id
+        if eid not in cache:
+            cache[eid] = target_corners(entity)
+        return cache[eid]
+
     def _rough_box(self, entity, view, now):
         """The vehicle's box on the screen from one box around all its parts in its own
         frame, found again every ROUGH_PERIOD: 8 corners a frame where target_corners takes 32
@@ -4906,7 +5033,7 @@ class Heatmap(object):
             inv = Math.Matrix(entity.matrix)
             inv.invert()
             V3 = Math.Vector3
-            pts = [inv.applyPoint(V3(c[0], c[1], c[2])) for c in target_corners(entity)]
+            pts = [inv.applyPoint(V3(c[0], c[1], c[2])) for c in self._corners(entity)]
             got = self._rough[entity.id] = (
                 now, (min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)),
                 (max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
@@ -5261,65 +5388,7 @@ class Heatmap(object):
 
         # spiral order: cast from the center of the grid outward so the aiming area is
         # always fresh even when a fine pass is interrupted
-        # the cells in C when the native helpers are there: the same cells in the same order
-        # with the same results, and the engine callables passed afresh after every yield
-        # The optional C pass has no per-cell vehicle depth test.
-        fast = self.native.pass_module() if he_result is None and not overlap else None
-        state = self.engine_times = None
-        if fast is not None:
-            try:
-                state = fast.pass_new(
-                    gw, gh, b''.join([bytes(row_of(j)) for j in xrange(gh)]), bytes(_GRAD_CAT),
-                    (cx, cy, cz, rx, ry, rz, ux, uy, uz, fx, fy, fz, tan_x, tan_y, left, top,
-                     cw, ch, t0, t1, gun_x, gun_y, gun_z),
-                    (int(cover), -1 if covered_code is None else covered_code, SCENE_FLAGS,
-                     COVER_GAP, PARALLAX_COS, TRACE_BACK, TRACE_FORWARD))
-            except Exception:
-                self.native.failed('pass_new', traceback.format_exc())
-        if state is not None:
-            shot_args = (mats, get_mat, full_pp, rules, lo, hi)
-            drift_t = None
-            while True:
-                try:
-                    if fast.pass_run(state, self.deadline - clock(), V3, collide, scene, space,
-                                     occluders, drift_t, shot_code, shot_args):
-                        break
-                except Exception:
-                    # it may be a bug of the C as well as the rules': Python casts this pass
-                    # again from the start, and raises what is the rules' fault as before
-                    self.native.failed('pass', traceback.format_exc())
-                    self.next_pass = 0.0
-                    return
-                work += clock() - slice_start
-                yield
-                try:
-                    app = target.appearance
-                    if app is None or app.collisions is None:
-                        return
-                    collide = app.collisions.collideAllWorld
-                except Exception:
-                    return
-                if cover:
-                    occluders = _occluders(target.id, view.pos, foot.center, foot.radius)
-                slice_start = clock()
-                frames += 1
-                now = Math.Matrix(target.matrix)
-                drift_t = None
-                if max(abs(p - q) for p, q in zip(_pose(now), base_pose)) > 1e-3:
-                    drift = Math.Matrix(base_inv)
-                    drift.postMultiply(now)
-                    drift_t = _affine(drift)
-            (codes, outside_cells, hit_cells, covered_cells, points, n_open,
-             cover_error, engine, hit_mask) = fast.pass_result(state, COVER_PROBES)
-            self.engine_times = engine
-            codes = bytearray(codes)
-            open_points = [base_inv.applyPoint(V3(*p)) for p in points]
-            if cover_error is not None:
-                self.cover_failed = True
-                log('cover test failed, the map shows through cover', repr(cover_error))
-            order = ()
-        else:
-            order = _spiral_order(gw, gh)
+        order = _spiral_order(gw, gh)
         n_cells = 0
 
         for idx in order:
@@ -5539,7 +5608,6 @@ class Heatmap(object):
                     slice_start = clock()
                     frames += 1
         mark = None
-        self.grid = None
         if aim is not None:
             found = []
             for _ in find_best(codes, gw, gh, aim[0] * aim[1], aim[2], found):
@@ -5548,9 +5616,6 @@ class Heatmap(object):
                     yield
                     slice_start = clock()
                     frames += 1
-            mark = self._marked(found[0], box, (left, top, cw, ch))
-            self.mark_disp = aim[0]
-            self.grid = (codes, gw, gh, left, top, cw, ch, box, aim[1])
         # the picture, encoded a slice at a time like the rays
         png = None
         if self._needs_png(codes, gw, gh):
@@ -5562,6 +5627,16 @@ class Heatmap(object):
                     slice_start = clock()
                     frames += 1
             png = out[0]
+            for _ in self._display_map(self, '', png, 3):
+                work += clock() - slice_start
+                yield
+                slice_start = clock()
+                frames += 1
+        self.grid = None
+        if aim is not None:
+            mark = self._marked(found[0], box, (left, top, cw, ch))
+            self.mark_disp = aim[0]
+            self.grid = (codes, gw, gh, left, top, cw, ch, box, aim[1])
         self.probes.set(target.id, open_points)
         self.silhouette = Silhouette(target.id, codes, hit_mask, (gw, gh, left, top, cw, ch),
                                      foot.anchor, done[0])
@@ -5599,16 +5674,6 @@ class Heatmap(object):
                    foot.skipped, foot.sil_note,
                    hit_cells, covered_cells, shell.kind, full_pp, work * 1000.0, frames, took,
                    self.cost * 1e6))
-            if self.engine_times is not None:
-                e = self.engine_times
-                log('  in C; the engine: %d camera rays %.1f ms (%.1f us each), %d cover rays '
-                    '%.1f ms (%.1f us), %d calls of vehicles on the cover line %.1f ms, %d shot '
-                    'rays from the gun %.1f ms (%.1f us), %d shell rules in Python %.1f ms; the '
-                    'rest of the pass %.1f ms'
-                    % (e[0], e[1] * 1e3, e[1] / max(e[0], 1) * 1e6, e[2], e[3] * 1e3,
-                       e[3] / max(e[2], 1) * 1e6, e[4], e[5] * 1e3, e[6], e[7] * 1e3,
-                       e[7] / max(e[6], 1) * 1e6, e[8], e[9] * 1e3,
-                       max(0.0, cast - e[1] - e[3] - e[5] - e[7] - e[9]) * 1e3))
             if self.passes == 1:
                 log(self._resolution_text())
 
@@ -5628,8 +5693,6 @@ class Heatmap(object):
         """One frame of work; returns the delay to the next one."""
         cfg = self.cfg
         player = BigWorld.player()
-        if not self.native.probed and self.native.module is not None:
-            self.native.probe(player)
         # all the work of a frame shares one budget: the heatmap first, as before; the marks
         # and the light get what it left, and a little at least (_left)
         frame_start = time.clock()
@@ -5692,7 +5755,7 @@ class Heatmap(object):
                 corners, box, view = scanned[1], scanned[2], scanned[3]
             else:
                 view = View()
-                corners = target_corners(target)
+                corners = self._corners(target)
                 box = view.box(corners)
             if box is None or box[2] < -1.0 or box[0] > 1.0 or box[3] < -1.0 or box[1] > 1.0:
                 # behind the camera or off the screen
@@ -5804,6 +5867,14 @@ class Heatmap(object):
         if spot:
             self.spot.frame(player, now, enemies, self._left(frame_end, SPOT_FLOOR, SPOT_SLICE),
                             light, count, compass)
+        if self._warmup is not None:
+            if enemies or target is not None or self.front.stopped or now - self.battle_start > 15.0:
+                self._warmup = None
+            elif (not front_active and not self._map_written and time.clock() < frame_end
+                  and now >= self._warm_after
+                  and BigWorld.entities.get(getattr(player, 'playerVehicleID', None)) is not None):
+                self._warm_icon()
+                self._warm_after = now + 0.05
         if cfg['debug']:
             self._profile(now, (frame_start, t_heat, t_maps, t_marks, time.clock()))
         if target is not None or front_active or sec_active or xray_active or threat_active or (
@@ -5870,11 +5941,12 @@ class Heatmap(object):
             log('frames: %.0f a second with the mod at work; it took %.2f ms a frame (heatmap '
                 '%.2f, other maps %.2f, marks %.2f, light %.2f), %.2f ms at most (%.2f, %.2f, '
                 '%.2f, %.2f); budget %.2f ms; peak texture update %.2f ms (the engine load %.2f, '
-                'pictures %s)'
+                'pictures %s, preloaded %d)'
                 % ((n / (now - p[0]), sum(p[2]) / n * 1e3) + tuple(v / n * 1e3 for v in p[2])
                    + (p[3] * 1e3,) + tuple(v * 1e3 for v in p[4])
                    + (self._slice() * 1e3, self._texture_peak * 1e3,
-                      self._texture_load * 1e3, MAP_EXT[0][1:])))
+                      self._texture_load * 1e3, MAP_EXT[0][1:], self._bg_maps)))
+            self._bg_maps = 0
             self._texture_peak = self._texture_load = 0.0
             self.prof = [now, 0, [0.0] * 4, 0.0, [0.0] * 4]
 
@@ -5920,7 +5992,7 @@ class Heatmap(object):
                         rough = self._rough_box(entity, view, BigWorld.time())
                         if rough is not None and not _intersects(only_box, rough):
                             continue
-                    corners, v = target_corners(entity), view
+                    corners, v = self._corners(entity), view
                     box = view.box(corners)
                 if box is None or box[2] < -1.0 or box[0] > 1.0 or box[3] < -1.0 or box[1] > 1.0:
                     continue
@@ -6018,7 +6090,11 @@ class Heatmap(object):
             return
         try:
             started = time.clock()
-            delay = self._frame()
+            self._frame_corners = {}
+            try:
+                delay = self._frame()
+            finally:
+                self._frame_corners = None
             self.mod_time = time.clock() - started
             self.errors = 0
             if delay:
@@ -6122,13 +6198,16 @@ class Heatmap(object):
         self.palette = self._make_palette()
         self.in_battle = True
         self.battle_start = BigWorld.time()
+        self._bg_maps = 0
+        self._bg_failed = False
+        self._warmup = self._icon_textures()
+        self._warm_after = self.battle_start
         self.front.cast_at = self.battle_start
         self.use_game_rules = True
         if not self.cache_ready:
             log('the picture folder was created in this session: the heatmap works after a restart')
         if self.cfg.get('spot_light'):
             self.spot.prepare(BigWorld.player())
-        self.native.load()
         self.tick_cb = BigWorld.callback(IDLE_PERIOD, self._tick)
 
     def _resolution_text(self):
@@ -6171,10 +6250,16 @@ class Heatmap(object):
             self.tick_cb = None
         self._drop_secondaries()
         self._drop_xrays()
+        self._warmup = None
+        self._icons = []
+        self._mark_tex = None
         self.threats.drop_textures()
         self.front.destroy()
         self.battle_start = 0.0
         self._rough.clear()
+        self._scan.clear()
+        self._scan_no = -1
+        self._primary_seen = None
         self._background_wait = 0
         self._background_busy = False
         self._texture_peak = self._texture_load = 0.0
@@ -6224,11 +6309,7 @@ def _hook_keys():
     game.handleKeyEvent = handleKeyEvent
 
 
-# ---- native helpers ----
-
-NATIVE_PACKAGED = 'mods/heatmap/heatmap_native.pyd'   # in the mod's package
-NATIVE_PROBE_CALLS = 200      # engine calls the probe times, from C and from Python
-
+# ---- tracking visible armor ----
 
 COVER_PROBES = 8          # points of the open armor on the map the cover check follows ...
 COVER_PROBES_FRAME = 4    # ... this many of them looked at a frame (some 6 us each) ...
@@ -6279,110 +6360,6 @@ class CoverProbes(object):
                                     V3(cx + dx * seen, cy + dy * seen, cz + dz * seen),
                                     SCENE_FLAGS) is not None
         return sum(self.blocked) >= COVER_HIDE * n
-
-
-class Native(object):
-    """The native helpers (native/heatmap_native.c), when they load.
-
-    The Lesta client has no python27.dll; OpenWG (installed with XVM) loads a bridge that
-    finds the interpreter's functions in Tanki.exe and exports them under that name, and an
-    extension linked to python27.dll then loads like anywhere else. The .pyd is written from
-    the mod's package to mods/temp/heatmap/<hash>/ and loaded from there, once a game session,
-    at the first battle; without the bridge the import fails and the mod goes on in Python.
-    probe() times the collision call from C and from Python once (1.14.0). Since 1.17.0 the
-    cells of the main map's passes are cast in C (Heatmap._pass); anything going wrong there
-    turns it off for the game session and the Python loop goes on."""
-
-    def __init__(self, owner):
-        self.owner = owner
-        self.module = None
-        self.tried = False
-        self.probed = False
-        self.pass_failed = False
-
-    def pass_module(self):
-        """The module, when it can cast a pass: loaded, new enough, not turned off."""
-        m = self.module
-        if m is None or self.pass_failed or not self.owner.cfg.get('native', False):
-            return None
-        return m if hasattr(m, 'pass_new') else None
-
-    def failed(self, what, text):
-        """C went wrong: Python casts the passes from now on."""
-        self.pass_failed = True
-        log('native %s failed, the passes go on in Python' % what, text)
-
-    def load(self):
-        if self.tried:
-            return self.module
-        self.tried = True
-        if not self.owner.cfg.get('native', False):
-            log('native: off in the settings')
-            return None
-        try:
-            import hashlib
-            import imp
-            section = ResMgr.openSection(NATIVE_PACKAGED)
-            data = section.asBinary if section is not None else None
-            if not data:
-                log('native: no %s in the package' % NATIVE_PACKAGED)
-                return None
-            folder = os.path.join(self.owner.root, 'mods', 'temp', 'heatmap',
-                                  hashlib.sha256(data).hexdigest()[:16])
-            path = os.path.join(folder, 'heatmap_native.pyd')
-            if not os.path.isfile(path) or os.path.getsize(path) != len(data):
-                if not os.path.isdir(folder):
-                    os.makedirs(folder)
-                with open(path + '.tmp', 'wb') as f:
-                    f.write(data)
-                if os.path.isfile(path):
-                    os.remove(path)
-                os.rename(path + '.tmp', path)
-            self.module = imp.load_dynamic('heatmap_native', path)
-            log('native: version %d loaded from %s' % (self.module.version(), path))
-        except ImportError as e:
-            log('native: not loaded (%s): the bridge python27.dll comes with XVM (OpenWG); '
-                'the heatmap goes on in Python' % e)
-            self.module = None
-        except Exception:
-            log('native: failed to load', traceback.format_exc())
-            self.module = None
-        return self.module
-
-    def probe(self, player):
-        """Once: what an engine call costs from C and from Python, and float work in each."""
-        if self.probed or self.module is None:
-            return
-        me = BigWorld.entities.get(getattr(player, 'playerVehicleID', None))
-        try:
-            collide = me.appearance.collisions.collideAllWorld
-            p = me.position
-        except Exception:
-            return      # not in the world yet: next frame
-        self.probed = True
-        try:
-            V3 = Math.Vector3
-            a, b = V3(p.x - 10.0, p.y + 1.0, p.z), V3(p.x + 10.0, p.y + 1.0, p.z)
-            n = NATIVE_PROBE_CALLS
-            from_c = self.module.call_cost(collide, (a, b), n) / n
-            t0 = time.clock()
-            for _ in xrange(n):
-                collide(a, b)
-            from_py = (time.clock() - t0) / n
-            rounds = 100000
-            spin_c = self.module.spin(rounds) / rounds
-            t0 = time.clock()
-            x, y, z, acc = 0.5, 0.25, 0.125, 0.0
-            for i in xrange(rounds):
-                k = 1.0 / (x * x + y * y + z * z + (i & 7))
-                acc += x * k + y * k * 0.5 + z * k * 0.25
-            spin_py = (time.clock() - t0) / rounds
-            log('native probe: collideAllWorld %.2f us from C, %.2f us from Python; float work '
-                '%.3f us in C, %.3f us in Python (%.0fx)'
-                % (from_c * 1e6, from_py * 1e6, spin_c * 1e6, spin_py * 1e6,
-                   spin_py / max(spin_c, 1e-9)))
-        except Exception:
-            log('native probe failed', traceback.format_exc())
 
 
 def _hook_shots():
