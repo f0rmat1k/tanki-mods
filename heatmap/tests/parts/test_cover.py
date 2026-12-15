@@ -60,4 +60,86 @@ WALL['broken'] = True
 frames(5)
 check(g.cover_failed and not g.probes.points, 'a broken scene call: the check stops, no harm')
 WALL['broken'] = False
+
+# A moving foreground vehicle must invalidate a stationary map, including a secondary.
+STATE.cam = look_at((0., 1., -12.), (0., 1., 40.))
+enemy.matrix.setRotateY(0.)
+enemy.matrix.translation = (0., 0., 40.)
+enemy.turret_yaw = 0.
+front = Vehicle(70, 2, (0., 0., 14.), 0.)
+ENTITIES[front.id] = front
+battle_with(quality=6, show_all_visible=True, covered_alpha=0.5, best_point=True)
+check(not any(bytearray(PUBLISHED[-1][0])) and not g.probes.points,
+      'a nearer vehicle hides the entire primary even with translucent cover')
+check(g.secondaries[front.id].pic is not None, 'the foreground stays visible')
+front.matrix.translation = (1.7, 0., 14.)
+frames(1000)
+data, w, h, rect, _ = PUBLISHED[-1]
+view = hm.View()
+leaks = edges = shown = 0
+for k, code in enumerate(bytearray(data)):
+    if not code:
+        continue
+    x = (rect[0] + (k % w + .5) * rect[2] / w) * view.tan_x
+    y = (rect[1] - (k // w + .5) * rect[3] / h) * view.tan_y
+    if front.appearance.collisions.collideAllWorld(Vector3(*view.pos),
+                                                  Vector3(x * 45, 1 + y * 45, 33)):
+        leaks += 1
+    shown += 1
+    edges += code == hm.SEAM
+check(0 < edges < shown and not leaks, 'partial overlap: %d visible, %d seam, %d leaks'
+      % (shown, edges, leaks))
+STATE.target = front
+frames(1000)
+rear = g.secondaries[enemy.id]
+check(rear.pic is not None and hm.SEAM in bytearray(rear.pic_sig[2]),
+      'the secondary also separates the visible parts')
+front.matrix.translation = (0., 0., 14.)
+frames(1000)
+check(rear.pic is None, 'moving into alignment hides the stationary secondary')
+front.matrix.translation = (8., 0., 14.)
+frames(1000)
+check(rear.pic is not None and hm.SEAM not in bytearray(rear.pic_sig[2]),
+      'moving clear restores the secondary without a seam')
+
+# The seam is confined to the four neighbours, even at the edge of a map.
+cut = hm.VehicleOverlap((), view, (4, 2, 0., 0., .1, .1))
+cut.cut[1] = 8
+codes = bytearray([hm.PEN, hm.PEN, hm.PEN, hm.MISS, hm.PEN, hm.PEN, hm.PEN, hm.PEN])
+for _ in cut.separate(codes):
+    pass
+check([i for i, c in enumerate(codes) if c == hm.SEAM] == [2, 7],
+      'a cut on the right edge never wraps to the left of the next row')
+
+# Single-map mode, even with wall filtering off. A vehicle behind the target
+# or to the side should receive no extra collision queries at all.
+STATE.target = enemy
+g.apply_settings(dict(show_all_visible=False, hide_covered=False, xray='off'))
+frames(400)
+for location in ((9., 0., 14.), (0., 0., 60.)):
+    front.matrix.translation = location
+    front.appearance.collisions.calls = 0
+    g.last_key = None
+    frames(400)
+    check(front.appearance.collisions.calls == 0 and any(bytearray(PUBLISHED[-1][0])),
+          'no extra rays for a vehicle at %r' % (location,))
+front.matrix.translation = (0., 0., 14.)
+frames(500)
+check(not any(bytearray(PUBLISHED[-1][0])), 'single map: no show-through with wall filtering off')
+
+# Stress a repeatedly moving foreground over a stationary target. Like test_visible,
+# model 15 us per collision, excluding the mock's own Python overhead.
+g.apply_settings(dict(show_all_visible=True, hide_covered=True, slice_ms=2.5))
+RAY_COST[0] = g.cost = 15e-6
+time.clock = lambda: _clock_extra[0]
+samples = []
+del PUBLISHED[:]
+for k in xrange(400):
+    front.matrix.translation = (1.7 + .8 * math.sin(k * .04), 0., 14.)
+    start = time.clock()
+    frames(1, dt=.005)
+    samples.append((time.clock() - start) * 1000)
+time.clock = _mock_clock
+check(0 < max(samples) < 3.0 and len(PUBLISHED) > 5 and not g.errors,
+      'moving overlap: %d maps, simulated peak %.3f ms' % (len(PUBLISHED), max(samples)))
 finish()

@@ -108,7 +108,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.20.1'
+__version__ = '1.21.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -209,6 +209,7 @@ IDLE_WORK = 0.0005            # a frame in which the mod took less than this cou
 # xray: low-resolution silhouettes of enemies behind walls
 XRAY_GW, XRAY_GH = 16, 12    # fixed grid for xray silhouettes
 XRAY_COLOR = (255, 100, 30, 100)  # RGBA: semi-transparent orange
+XRAY_GUN_COLOR = (255, 183, 75, 150)
 XRAY_RATE = 2.0               # updates per second for xray silhouettes
 XRAY_MAX = 5                  # most enemies to draw xray silhouettes for
 XRAY_MODES = ('off', 'always', 'key')   # panel cycle order
@@ -250,6 +251,7 @@ REFRESH_SHIFT_CUT = 0.02      # ... if the screen edge cut the box: it was cast 
 STILL_CHECK_PERIOD = 0.10     # seconds between looks whether a finished fine map still holds
 
 MISS, PEN, MARGINAL, NO_PEN, RICOCHET, NO_DAMAGE = range(6)
+SEAM = 6                  # visible rim of a rear vehicle at an overlap
 COVERED = 128             # bit 7: the same outcome, seen through cover
 GRAD_BASE = 16            # first gradient code (marginal penetration, continuous)
 GRAD_COUNT = 32           # gradient steps: 16 = nearly PEN, 47 = nearly NO_PEN
@@ -1110,6 +1112,7 @@ class Footprint(object):
 def _occluders(target_id, cam, center, radius, shooter_id=None):
     """collideAllWorld of the vehicles that may hide the target from the camera: live allies
     (not the player) and wrecks, only those near the line from the camera to the target.
+    Live enemies in camera maps are handled separately by VehicleOverlap.
     With shooter_id (an enemy gun in place of the camera, the player the target) every vehicle
     but those two counts, live enemies too.
     Never keep what this returns past the frame: a vehicle that dies swaps its collision model,
@@ -1151,12 +1154,91 @@ def _occluders(target_id, cam, center, radius, shooter_id=None):
     return out
 
 
+def _intersects(a, b):
+    return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
+
+
+def _overlap_changed(old, new, loose=1.0):
+    if len(old) != len(new):
+        return True
+    for (eid, _, pose), (other, _, moved) in zip(old, new):
+        if eid != other or len(pose) != len(moved):
+            return True
+        for a, b in zip(pose, moved):
+            if abs(a - b) > 0.02 * loose:
+                return True
+    return False
+
+
+class VehicleOverlap(object):
+    """Only cells inside another vehicle's projection need a depth test. Keep IDs,
+    never engine collision objects, between slices of a pass."""
+
+    def __init__(self, obstacles, view, grid):
+        gw, gh, left, top, cw, ch = grid
+        self.origin = Math.Vector3(*view.pos)
+        self.pos = view.pos
+        self.rows = [[] for _ in xrange(gh)]
+        self.cut = [0] * (gh + 2)
+        self.width = gw
+        for eid, box, _ in obstacles:
+            i0 = max(0, int((box[0] - left) / cw))
+            i1 = min(gw, int((box[2] - left) / cw) + 1)
+            j0 = max(0, int((top - box[3]) / ch))
+            j1 = min(gh, int((top - box[1]) / ch) + 1)
+            for j in xrange(j0, j1):
+                self.rows[j].append((i0, i1, eid))
+
+    def contains(self, i, j):
+        for start, stop, eid in self.rows[j]:
+            if start <= i < stop:
+                return True
+        return False
+
+    def blocked(self, i, j, dx, dy, dz, depth):
+        end = None
+        for start, stop, eid in self.rows[j]:
+            if not start <= i < stop:
+                continue
+            if end is None:
+                x, y, z = self.pos
+                t = depth - 0.001
+                end = Math.Vector3(x + dx * t, y + dy * t, z + dz * t)
+            try:
+                entity = BigWorld.entities.get(eid)
+                if entity is not None and entity.appearance.collisions.collideAllWorld(
+                        self.origin, end):
+                    self.cut[j + 1] |= 1 << i
+                    return True
+            except Exception:
+                continue    # left the world during a pass
+        return False
+
+    def separate(self, codes):
+        # Dilate the cut by one cell, painting only its visible four-neighbours.
+        gw, cut = self.width, self.cut
+        mask = (1 << gw) - 1
+        for j in xrange(1, len(cut) - 1):
+            row = cut[j]
+            edge = ((row << 1) | (row >> 1) | cut[j - 1] | cut[j + 1]) & ~row & mask
+            while edge:
+                bit = edge & -edge
+                idx = (j - 1) * gw + bit.bit_length() - 1
+                if MISS < codes[idx] < COVERED:
+                    codes[idx] = SEAM
+                edge ^= bit
+            if not j & 7:
+                yield
+
+
 def scene_moved(a, b, loose=1.0, parts=True):
     """True if scene b is not scene a seen again (scenes: Heatmap._scene). The camera and the
     gun are compared as directions and distances from the target, in its own frame, so turning
     the camera with the mouse is not a move, and a step of the player counts by the angle it
     makes at the target. loose widens every limit by that factor; parts=False leaves out the
     turret and the gun of the target."""
+    if _overlap_changed(a[6], b[6], loose):
+        return True
     if (a[0][0] != b[0][0] or abs(a[0][1] - b[0][1]) > STILL_PEN * loose
             or len(a[3]) != len(b[3]) or abs(a[4] - b[4]) > STILL_ZOOM * loose * a[4]):
         return True
@@ -2098,6 +2180,8 @@ class SecondaryOverlay(object):
         scene_fn, space = BigWorld.collideSegment if cover else None, BigWorld.player().spaceID
         occluders = _occluders(target.id, view.pos, foot.center, foot.radius) if cover else []
         covered_code = COVERED if owner.palette[COVERED + PEN][3:] != b'\x00' else None
+        overlap = VehicleOverlap(done[0][6], view, grid) if done[0][6] else None
+        batch_mask = 3 if overlap else 7
         get_mat = target.getMatinfo
         mats = {}
         codes = bytearray(gw * gh)
@@ -2131,8 +2215,9 @@ class SecondaryOverlay(object):
                 hits = collide(a, b)
                 if hits:
                     d0 = hits[0][0]
+                    clipped = overlap and overlap.blocked(i, j, dx, dy, dz, t0 + d0)
                     hidden = False
-                    if cover:
+                    if cover and not clipped:
                         seen = t0 + d0 - COVER_GAP
                         if seen > 1.0:
                             cam_a = V3(cx + dx, cy + dy, cz + dz)
@@ -2152,7 +2237,7 @@ class SecondaryOverlay(object):
                                             break
                                     except Exception:
                                         pass
-                    if hidden and covered_code is None:
+                    if clipped or (hidden and covered_code is None):
                         code = MISS
                     else:
                         hx, hy, hz = sx + dx * d0, sy + dy * d0, sz + dz * d0
@@ -2188,7 +2273,7 @@ class SecondaryOverlay(object):
                     codes[row + i] = code
                 # Count actual rays: the footprint can skip every eighth grid index.
                 rays += 1
-                if not rays & 7 and clock() >= self.deadline:
+                if not rays & batch_mask and clock() >= self.deadline:
                     yield
                     # the target may have been destroyed while yielded
                     try:
@@ -2209,6 +2294,10 @@ class SecondaryOverlay(object):
                     else:
                         drift = None
 
+        if overlap:
+            for _ in overlap.separate(codes):
+                if clock() >= self.deadline:
+                    yield
         png = None
         if any(codes) and ((gw, gh, bytes(codes)) != self.pic_sig or self.comp is None):
             out = []
@@ -2223,7 +2312,7 @@ class SecondaryOverlay(object):
 # ---- xray: silhouettes of enemies behind walls ----
 
 class XrayOverlay(object):
-    """A solid-colour silhouette of an enemy behind a wall.
+    """A two-colour silhouette of an enemy behind a wall.
 
     No penetration analysis -- just show the outline so the player knows which way
     the enemy faces. About XRAY_GW x XRAY_GH cells, XRAY_FOCUS_CELLS for the one nearest
@@ -2310,6 +2399,7 @@ class XrayOverlay(object):
             return
 
         color = bytes(bytearray(XRAY_COLOR))
+        barrel = bytes(bytearray(XRAY_GUN_COLOR))
         empty = bytes(bytearray((0, 0, 0, 0)))
         rows = []
         n = 0
@@ -2330,7 +2420,11 @@ class XrayOverlay(object):
                 b = V3(cx + dx * t1, cy + dy * t1, cz + dz * t1)
                 if drift is not None:
                     a, b = drift.applyPoint(a), drift.applyPoint(b)
-                row.append(color if collide(a, b) else empty)
+                hits = collide(a, b)
+                if hits:
+                    row.append(barrel if hits[0][3] == 3 else color)
+                else:
+                    row.append(empty)
                 n += 1
                 if not n & 7 and clock() > self.deadline:
                     yield
@@ -4481,6 +4575,7 @@ class Heatmap(object):
                     g = int(mar_rgb[1] + (nop_rgb[1] - mar_rgb[1]) * s + 0.5)
                     b = int(mar_rgb[2] + (nop_rgb[2] - mar_rgb[2]) * s + 0.5)
                 pal[offset + GRAD_BASE + step] = struct.pack('4B', r, g, b, a)
+        pal[SEAM] = struct.pack('4B', 20, 24, 30, int(min(220, alpha * 1.7)))
         return pal
 
     def _rows(self, codes, gw, gh):
@@ -4896,9 +4991,36 @@ class Heatmap(object):
         except Exception:
             return own.x, own.y + 2.0, own.z
 
+    def _overlaps(self, player, target, view, corners, box):
+        """Candidates in front of this map. Reuse the frame's projections when drawing
+        several maps. Retain numeric snapshots only, so a moving neighbour can invalidate
+        a parked target's map without keeping a vehicle alive."""
+        multi = self.cfg.get('show_all_visible') or self._xray_active()
+        scan = self._on_screen(player, None if multi else box)
+        fx, fy, fz = view.fwd
+        far = None
+        out = []
+        for eid, (entity, points, bounds, _) in scan.iteritems():
+            if eid == target.id or not _intersects(box, bounds):
+                continue
+            if self.cfg['show_allies'] and entity.publicInfo['team'] == player.team:
+                continue
+            if far is None:
+                far = max(x * fx + y * fy + z * fz for x, y, z in corners)
+            if all(x * fx + y * fy + z * fz >= far for x, y, z in points):
+                continue
+            # Screen drift relative to this map, plus one corner per part for turns
+            # (including a rotating turret inside unchanged outer bounds).
+            w, h = max(1e-6, box[2] - box[0]), max(1e-6, box[3] - box[1])
+            pose = [(bounds[0] - box[0]) / w, (bounds[1] - box[1]) / h,
+                    (bounds[2] - box[0]) / w, (bounds[3] - box[1]) / h]
+            pose.extend(v * (0.02 / STILL_PART) for p in points[7::8] for v in p)
+            out.append((eid, bounds, tuple(pose)))
+        return tuple(sorted(out))
+
     def _scene(self, player, target, view, corners, box):
         """What a pass depends on: (shell and its penetration; the camera, the gun and the
-        corners of the target's parts in the target's own frame; the zoom; the box on screen).
+        corners of the target's parts in the target's own frame; zoom; box; live overlaps).
         Two scenes are compared by scene_moved and box_drifted."""
         shot = player.getVehicleDescriptor().shot
         shell = shot.shell
@@ -4916,7 +5038,8 @@ class Heatmap(object):
             p = inv.applyPoint(V3(c[0], c[1], c[2]))
             parts.append((p.x, p.y, p.z))
         return ((getattr(shell, 'compactDescr', shell.kind), int(round(pen))),
-                (cam.x, cam.y, cam.z), (gun.x, gun.y, gun.z), parts, view.tan_y, box)
+                (cam.x, cam.y, cam.z), (gun.x, gun.y, gun.z), parts, view.tan_y, box,
+                self._overlaps(player, target, view, corners, box))
 
     def _fast_cells(self):
         """How many cells a fast pass may have to be done in time for the next one: the work
@@ -5114,6 +5237,8 @@ class Heatmap(object):
         scene, space = BigWorld.collideSegment if cover else None, BigWorld.player().spaceID
         occluders = _occluders(target.id, view.pos, foot.center, foot.radius) if cover else []
         covered_code = COVERED if self.palette[COVERED + PEN][3:] != b'\x00' else None
+        overlap = VehicleOverlap(done[0][6], view, grid) if done[0][6] else None
+        batch_mask = 3 if overlap else 7
         covered_cells = outside_cells = 0
         get_mat = target.getMatinfo
         mats = {}
@@ -5138,7 +5263,8 @@ class Heatmap(object):
         # always fresh even when a fine pass is interrupted
         # the cells in C when the native helpers are there: the same cells in the same order
         # with the same results, and the engine callables passed afresh after every yield
-        fast = self.native.pass_module() if he_result is None else None
+        # The optional C pass has no per-cell vehicle depth test.
+        fast = self.native.pass_module() if he_result is None and not overlap else None
         state = self.engine_times = None
         if fast is not None:
             try:
@@ -5204,6 +5330,9 @@ class Heatmap(object):
                 # no part of the target there: the ray would miss
                 fill, nbr = True, MISS
                 outside_cells += 1
+            elif overlap and overlap.contains(i, j):
+                # Interpolation could bridge right across a thin foreground part.
+                fill = False
             else:
                 # ---- adaptive grid: skip the raycast when enough computed neighbours agree ----
                 cat = -1    # category: -1 = none yet; -2 = disagree
@@ -5303,8 +5432,9 @@ class Heatmap(object):
                 hit_mask[idx] = 1
                 d0 = hits[0][0]
                 # cover first: a cell hidden and not drawn needs no shell
+                clipped = overlap and overlap.blocked(i, j, dx, dy, dz, t0 + d0)
                 hidden = False
-                if cover:
+                if cover and not clipped:
                     seen = t0 + d0 - COVER_GAP    # meters from the camera
                     if seen > 1.0:
                         cam_a = V3(cx + dx, cy + dy, cz + dz)
@@ -5326,9 +5456,9 @@ class Heatmap(object):
                                         break
                                 except Exception:
                                     pass
-                if hidden:
+                if clipped or hidden:
                     covered_cells += 1
-                if hidden and covered_code is None:
+                if clipped or (hidden and covered_code is None):
                     code = MISS
                 else:
                     # the point the camera sees, and the shot from the gun to it
@@ -5374,7 +5504,7 @@ class Heatmap(object):
                         V3(sx + dx * d0, sy + dy * d0, sz + dz * d0)))
             done_mask[idx] = 1
             n_cells += 1
-            if not n_cells & 7 and clock() > self.deadline:
+            if not n_cells & batch_mask and clock() > self.deadline:
                 work += clock() - slice_start
                 yield
                 # the target may have been destroyed while yielded
@@ -5401,6 +5531,13 @@ class Heatmap(object):
         work += clock() - slice_start
         slice_start = clock()
         cast = work             # the rays alone: what a cell costs
+        if overlap:
+            for _ in overlap.separate(codes):
+                if clock() >= self.deadline:
+                    work += clock() - slice_start
+                    yield
+                    slice_start = clock()
+                    frames += 1
         mark = None
         self.grid = None
         if aim is not None:
@@ -5588,7 +5725,8 @@ class Heatmap(object):
                     if scene is None:
                         scene = self._scene(player, target, view, corners, box)
                     done = self.last_key
-                    if done is None or scene_moved(done[0], scene, LOOSE):
+                    if (done is None or _overlap_changed(done[0][6], scene[6])
+                            or scene_moved(done[0], scene, LOOSE)):
                         level = 0
                     elif scene_moved(done[0], scene):
                         # a small change: the same sharpness again, the picture on the screen
@@ -5754,7 +5892,7 @@ class Heatmap(object):
         """Seconds of a frame the own-tank map may cast for."""
         return min(self._slice() * FRONT_SLICE_SHARE, FRONT_MAX_SLICE)
 
-    def _on_screen(self, player):
+    def _on_screen(self, player, only_box=None):
         """{id: (entity, corners, box, view)} of the targets on the screen this frame, the
         aimed one too. Found once a frame and shared by the focus count, the secondary maps
         and the xray silhouettes."""
@@ -5778,6 +5916,10 @@ class Heatmap(object):
                         view = View()
                     if view.outside(entity.position):
                         continue
+                    if only_box is not None:
+                        rough = self._rough_box(entity, view, BigWorld.time())
+                        if rough is not None and not _intersects(only_box, rough):
+                            continue
                     corners, v = target_corners(entity), view
                     box = view.box(corners)
                 if box is None or box[2] < -1.0 or box[0] > 1.0 or box[3] < -1.0 or box[1] > 1.0:
@@ -5785,7 +5927,8 @@ class Heatmap(object):
                 result[entity.id] = (entity, corners, box, v)
             except Exception:
                 continue   # a vehicle that is just leaving the world
-        self._scan, self._scan_no = result, self.frame_no
+        if only_box is None:
+            self._scan, self._scan_no = result, self.frame_no
         return result
 
     def _visible_enemies(self, player):
@@ -5837,6 +5980,12 @@ class Heatmap(object):
                 continue
             ov = self.secondaries[tid]
             entity, corners, box, view = visible[tid]
+            if ov.job is not None and ov.job_fine and now >= ov.next_pass:
+                overlaps = self._overlaps(player, entity, view, corners, box)
+                if _overlap_changed(ov.job_scene[6], overlaps, LOOSE):
+                    ov.job = None
+                else:
+                    ov.next_pass = now + STILL_CHECK_PERIOD
             if ov.job is None and now >= ov.next_pass:
                 scene = self._scene(player, entity, view, corners, box)
                 done = ov.last_key

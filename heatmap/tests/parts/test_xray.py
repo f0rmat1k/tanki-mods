@@ -15,6 +15,7 @@ check(len(g.xrays) == 0, 'no xray overlays when off')
 
 # put an enemy behind a wall and enable xray
 enemy4 = Vehicle(14, 2, (0.5, 0.0, 22.0), 0.0)
+enemy4.turret_yaw = math.radians(90.)
 ENTITIES[enemy4.id] = enemy4
 WALL['x'] = 2.0   # the wall now blocks the view to enemy4
 g.apply_settings({'xray': 'always'})
@@ -41,6 +42,9 @@ xr_rows = xr_ov.pic_sig[2]
 xr_color = bytes(bytearray(hm.XRAY_COLOR))
 xr_hit = sum(r.count(xr_color) for r in xr_rows)
 check(xr_hit > 10, 'xray silhouette has cells (%d)' % xr_hit)
+gun_color = bytes(bytearray(hm.XRAY_GUN_COLOR))
+check(gun_color != xr_color and any(gun_color in r for r in xr_rows),
+      'the exposed barrel has its own xray colour')
 
 # the primary target should NOT have an xray overlay (it has the heatmap)
 check(enemy.id not in g.xrays, 'primary target has no xray (heatmap instead)')

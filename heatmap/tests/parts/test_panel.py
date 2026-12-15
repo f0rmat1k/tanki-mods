@@ -228,7 +228,7 @@ ally_no_coll_codes = PUBLISHED[-1][0]
 ally_no_coll_kept = [i for i in range(len(ally_no_coll_codes)) if ally_no_coll_codes[i] != '\x00']
 check(len(ally_no_coll_kept) > len(ally_kept),
       'ally without collisions does not hide anything')
-# an enemy (team 2) that is alive is NOT an ally, should not hide
+# A live enemy in the same position also clips the map and adds a seam.
 enemy_bystander = Vehicle(51, 2, (0.0, 0.0, 15.0), 0.0)
 enemy_bystander.alive = True
 ENTITIES[enemy_bystander.id] = enemy_bystander
@@ -239,8 +239,9 @@ frames(600)
 enemy_bystander_codes = PUBLISHED[-1][0]
 enemy_bystander_kept = [i for i in range(len(enemy_bystander_codes))
                         if enemy_bystander_codes[i] != '\x00']
-check(len(enemy_bystander_kept) > len(ally_kept),
-      'a live enemy does not get ally occlusion treatment')
+check(0 < len(enemy_bystander_kept) < len(ally_no_coll_kept)
+      and hm.SEAM in bytearray(enemy_bystander_codes),
+      'a live enemy in front clips the map and separates the two vehicles')
 del ENTITIES[enemy_bystander.id]
 g.last_key = None
 del PUBLISHED[:]

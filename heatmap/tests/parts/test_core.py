@@ -135,10 +135,9 @@ save_png(os.path.join(CACHE, g.files[-1]), 'ap.png')
 save_png(os.path.join(CACHE, g.files[0]), 'ap_fast.png')
 game_codes = codes
 
-# add extra enemies so _count_on_screen > FOCUS_FEW and boost=1.0 for the rest of the tests
-# (focus boost was already verified on the grid above)
-_crowd_a = Vehicle(80, 2, (-4.0, 0.0, 20.0), 0.0)
-_crowd_b = Vehicle(81, 2, (5.0, 0.0, 24.0), 0.0)
+# Keep the bystanders clear: the rules comparison uses a reference with no occlusion.
+_crowd_a = Vehicle(80, 2, (-11.0, 0.0, 20.0), 0.0)
+_crowd_b = Vehicle(81, 2, (12.0, 0.0, 24.0), 0.0)
 ENTITIES[_crowd_a.id] = _crowd_a
 ENTITIES[_crowd_b.id] = _crowd_b
 
