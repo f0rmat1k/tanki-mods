@@ -108,7 +108,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.24.0'
+__version__ = '1.25.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -129,9 +129,10 @@ DEFAULTS = {
     'slice_ms': None,         # most milliseconds of ray casting per frame
     'updates_per_sec': None,  # fast passes per second while something moves
     'hold': 1.0,              # seconds the map stays after the crosshair left the target
-    'alpha': 0.5,
+    'alpha': 0.5,             # 2D maps only, including the automatic fallback
     'render_mode': '2d',      # primary map: 2d / auto (2d behind obstacles) / 3d
-    'projection_boost': 0.65,  # fraction of alpha in the screen tint over 3D, 0: decals only
+    'projection_boost': 0.20,  # independent screen tint over 3D, 0: decals only
+    'auto_label': True,        # show the renderer of the published primary map
     'margin': 0.10,           # yellow band: the armor is within this share of the penetration
     'show_allies': False,
     'show_all_visible': False,  # draw heatmaps on all visible enemies, not only the aimed one
@@ -402,6 +403,10 @@ def _load_config(root):
             if not isinstance(user.get('quality'), (int, float)):
                 user.pop('quality', None)
             colors = user.pop('colors', None)
+            # 1.24 stored a 65% screen layer over the scene by default.
+            if 'auto_label' not in user and user.get('projection_boost') == 0.65:
+                del user['projection_boost']
+                rewrite = True
             cfg.update(user)
             if cfg['render_mode'] not in ('2d', 'auto', '3d'):
                 cfg['render_mode'] = DEFAULTS['render_mode']
@@ -709,6 +714,123 @@ class Rules(object):
         return armor / cos
 
 
+KINETIC_KINDS = ('ARMOR_PIERCING', 'ARMOR_PIERCING_CR', 'ARMOR_PIERCING_FSDS')
+
+
+class SceneCover(object):
+    """Keep the visual obstacle test separate from the game's destructible data.
+    A trace returns the number of confirmed light objects, or -1 for cover."""
+
+    def __init__(self):
+        self.kinetic = False
+        self.cache = {}
+        self.lookup = self.broken = self.descriptors = None
+        self.reported = False
+        self.seen = set()
+        # Fallbacks from 1.47 scripts/destructibles.xml. The production client
+        # omits the corresponding properties when it builds its in-memory cache.
+        self.max_hp, self.loss = 19., 25.
+
+    def start(self):
+        try:
+            import AreaDestructibles
+            from helpers.EffectMaterialCalculation import isDestructibleBroken
+            self.lookup = BigWorld.getMatInfoNearPoint
+            self.broken = isDestructibleBroken
+            self.descriptors = AreaDestructibles
+        except (ImportError, AttributeError) as error:
+            log('map cover: destructible data unavailable, keeping cover: %s' % error)
+            return
+        try:
+            sec = ResMgr.openSection('scripts/destructibles.xml')
+            self.max_hp = sec.readFloat('maxHpForShootingThrough', self.max_hp)
+            # All materials in the current client have the same minimum.
+            reduction = sec.readVector2('projectilePiercingPowerReduction/ground')
+            if reduction[1] > 0.:
+                self.loss = float(reduction[1])
+        except Exception:
+            pass
+
+    def _object(self, space, point, mat, dx, dy, dz):
+        # The same small patch of a sign or fence is sampled many times.
+        # Cache only classification data. No model or collision references.
+        x, y, z = point.x, point.y, point.z
+        key = (mat, int(x * 4.), int(y * 4.), int(z * 4.))
+        if key in self.cache:
+            return self.cache[key]
+        start = Math.Vector3(x - dx, y - dy, z - dz)
+        end = Math.Vector3(x + dx, y + dy, z + dz)
+        ok, pos, _, kind, name = self.lookup(space, start, end, point, self.broken)
+        if not ok or kind != mat or not name or (pos - point).length > .15:
+            return None
+        desc = self.descriptors.g_cache.getDescByFilename(name)
+        hp = None
+        if desc:
+            part = desc['modules'].get(mat) if 'modules' in desc else desc
+            if part:
+                hp = part.get('health')
+        allowed = hp is not None and 0 < hp <= self.max_hp
+        if len(self.seen) < 24 and (name, mat) not in self.seen:
+            self.seen.add((name, mat))
+            log('map cover: %s mat=%d hp=%s light=%s' %
+                (name.rsplit('/', 1)[-1], mat, hp, allowed))
+        if len(self.cache) >= 1024:
+            self.cache.clear()
+        self.cache[key] = name if allowed else None
+        return self.cache[key]
+
+    def trace(self, space, a, b, kinetic=None):
+        scene = BigWorld.collideSegment
+        hit = scene(space, a, b, SCENE_FLAGS)
+        if hit is None:
+            return 0
+        if kinetic is None:
+            kinetic = self.kinetic
+        if not kinetic or self.lookup is None:
+            return -1
+        # Only intact destructible materials are candidates. Ordinary terrain,
+        # rocks, damaged buildings and unknown objects stay opaque.
+        try:
+            mat = getattr(hit, 'matKind', -1)
+            if not 71 <= mat <= 86:
+                return -1
+            delta = b - a
+            length = delta.length
+            if length < .001:
+                return -1
+            dx, dy, dz = delta.x / length, delta.y / length, delta.z / length
+            last, last_dist, previous, count = None, -10., -1., 0
+            for _ in xrange(4):
+                point = hit.closestPoint
+                dist = (point - a).length
+                if dist <= previous + .005:
+                    return -1
+                previous = dist
+                obj = self._object(space, point, mat, dx, dy, dz)
+                if obj is None:
+                    return -1
+                # The two faces of a light prop are normally one object.
+                if obj != last or dist - last_dist > 2.:
+                    count += 1
+                    last, last_dist = obj, dist
+                if length - dist <= .03:
+                    return count
+                # Continue past this surface. A rock immediately behind it
+                # must still clip the map.
+                start = Math.Vector3(point.x + dx * .03, point.y + dy * .03, point.z + dz * .03)
+                hit = scene(space, start, b, SCENE_FLAGS)
+                if hit is None:
+                    return count
+                mat = getattr(hit, 'matKind', -1)
+                if not 71 <= mat <= 86:
+                    return -1
+        except Exception:
+            if not self.reported:
+                self.reported = True
+                log('destructible lookup failed, keeping cover', traceback.format_exc())
+        return -1
+
+
 def _shot_at(target, collide, gun, hx, hy, hz, drift, he_result, min_pp, max_pp,
              mats, get_mat, full_pp, rules, lo, hi, cache):
     """The camera only selects a surface. Always evaluate it from the gun.
@@ -737,7 +859,7 @@ def _shot_at(target, collide, gun, hx, hy, hz, drift, he_result, min_pp, max_pp,
     # only when the material stack and angles are the same.
     if cache is None or (rules.jet_loss and len(hits) > 1):
         return shot_code(hits, mats, get_mat, full_pp, rules, lo, hi)
-    key = tuple((h[3], h[2], int(h[1] * 1000)) for h in hits)
+    key = (full_pp, tuple((h[3], h[2], int(h[1] * 1000)) for h in hits))
     code = cache.get(key)
     if code is None:
         code = cache[key] = shot_code(hits, mats, get_mat, full_pp, rules, lo, hi)
@@ -1692,7 +1814,7 @@ def render_panel(cfg, res, font, measured=None):
 
     # transparency: [-] track [+] value; the track is clicked or dragged
     percent = transparency(cfg)
-    c.text(font, PAD, mid(y, y + ROW), u'Прозрачность', P_TEXT)
+    c.text(font, PAD, mid(y, y + ROW), u'Прозрачность 2D', P_TEXT)
     value = u'%d%%' % percent
     c.text(font, W - PAD - width(value), mid(y, y + ROW), value, P_VALUE)
     plus = (W - PAD - 46 - 24, y + 3, W - PAD - 46, y + ROW - 3)
@@ -2215,7 +2337,9 @@ class SecondaryOverlay(object):
             min_pp, max_pp = _CrosshairShotResults._computePiercingPowerRandomization(shell)
         collide = target.appearance.collisions.collideAllWorld
         cover = bool(owner.cfg['hide_covered']) and not owner.cover_failed
-        scene_fn, space = BigWorld.collideSegment if cover else None, BigWorld.player().spaceID
+        trace, space = owner.scene_cover.trace, BigWorld.player().spaceID
+        kinetic = shell.kind in KINETIC_KINDS
+        loss = owner.scene_cover.loss
         occluders = _occluders(target.id, view.pos, foot.center, foot.radius) if cover else []
         covered_code = COVERED if owner.palette[COVERED + PEN][3:] != b'\x00' else None
         overlap = VehicleOverlap(done[0][6], view, grid) if done[0][6] else None
@@ -2254,16 +2378,15 @@ class SecondaryOverlay(object):
                 if hits:
                     d0 = hits[0][0]
                     clipped = overlap and overlap.blocked(i, j, dx, dy, dz, t0 + d0)
-                    hidden = False
+                    hidden, crossed = False, 0
                     if cover and not clipped:
                         seen = t0 + d0 - COVER_GAP
                         if seen > 1.0:
                             cam_a = V3(cx + dx, cy + dy, cz + dz)
                             cam_b = V3(cx + dx * seen, cy + dy * seen, cz + dz * seen)
                             try:
-                                hidden = scene_fn(
-                                    space, cam_a, cam_b,
-                                    SCENE_FLAGS) is not None
+                                crossed = trace(space, cam_a, cam_b, kinetic)
+                                hidden = crossed < 0
                             except Exception:
                                 cover = hidden = False
                                 owner.cover_failed = True
@@ -2279,9 +2402,10 @@ class SecondaryOverlay(object):
                         code = MISS
                     else:
                         hx, hy, hz = sx + dx * d0, sy + dy * d0, sz + dz * d0
+                        pp = max(0., full_pp - loss * crossed) if crossed > 0 else full_pp
                         code = _shot_at(target, collide, shot_origin, hx, hy, hz, drift,
                                         he_result, min_pp, max_pp, mats, get_mat,
-                                        full_pp, rules, lo, hi, None)
+                                        pp, rules, lo, hi, None)
                         if hidden:
                             code |= covered_code
                     codes[row + i] = code
@@ -2529,14 +2653,14 @@ class XrayOverlay(object):
         self.job = None
 
 
-def _is_behind_wall(entity, view):
+def _is_behind_wall(entity, view, cover):
     """True if the static scene blocks the line from the camera to the entity's center."""
     try:
         pos = entity.position
         vp = view.pos
         a = Math.Vector3(vp[0], vp[1], vp[2])
         b = Math.Vector3(pos.x, pos.y + 1.0, pos.z)   # roughly center mass
-        return BigWorld.collideSegment(BigWorld.player().spaceID, a, b, SCENE_FLAGS) is not None
+        return cover.trace(BigWorld.player().spaceID, a, b) < 0
     except Exception:
         return False
 
@@ -4477,6 +4601,9 @@ class Heatmap(object):
                                   # finished pass
         self.last_look = None     # (target id, time, scene) when the next pass was last chosen
         self.mark_comp = None     # the picture of the mark
+        self.mode_comp = None
+        self.mode_textures = {}
+        self.published_mode = None
         self._mark_tex = None
         self.projector = None     # 3D or auto controller, only during a battle
         self.mark_uv = None       # where the mark is in the target's box: shares of it, from
@@ -4491,6 +4618,7 @@ class Heatmap(object):
         self.pic_sig = None       # (w, h, rows) of the picture in the texture
         self.cur_box = None
         self.probes = CoverProbes()   # the open armor of the map on the screen, for cover
+        self.scene_cover = SceneCover()
         self.silhouette = None    # where the last pass found its target (Silhouette)
         self.sil_notes = {}       # what the silhouette did in the passes of the battle: count
         self.cover_drops = 0      # maps dropped because their target went behind cover
@@ -4574,6 +4702,11 @@ class Heatmap(object):
     def _icon_textures(self):
         """Only the fixed, frequently reused icons. Unattached components keep engine
         textures resident across counter changes and repeated sightings until battle end."""
+        if self.cfg['auto_label'] and self.cfg['render_mode'] == 'auto':
+            for mode in ('2D', '3D'):
+                tex = self._mode_texture(mode)
+                if tex:
+                    yield tex
         if self.cfg['fire_count']:
             k = GUI.screenResolution()[1] / 1080.0
             for count in (1, 2, 3, 4, 5):
@@ -4739,7 +4872,8 @@ class Heatmap(object):
             boost = min(1.0, max(0.0, float(self.cfg['projection_boost'])))
         except (ValueError, TypeError):
             boost = DEFAULTS['projection_boost']
-        p.colours = self.palette[:]
+        # Both the projected decals and their tint ignore the 2D opacity slider.
+        p.colours = self._make_palette(opacity=1.0)
         if p.colours[RICOCHET][:3] == b'\x88\x00\x00':
             p.colours[RICOCHET] = b'\xff\x20\x48' + p.colours[RICOCHET][3:]
         p.tint = None
@@ -4768,9 +4902,9 @@ class Heatmap(object):
         GUI.addRoot(c)
         return c
 
-    def _needs_png(self, codes, gw, gh):
+    def _needs_png(self, codes, gw, gh, palette):
         """The grid differs from the picture on the screen: it is to be encoded."""
-        return any(codes) and ((gw, gh, bytes(codes), id(self.palette)) != self.pic_sig
+        return any(codes) and ((gw, gh, bytes(codes), id(palette)) != self.pic_sig
                                or self.comp is None)
 
     def _publish(self, target, codes, gw, gh, rect, box, mark=None, png=None):
@@ -4780,8 +4914,13 @@ class Heatmap(object):
             self.pic = None
             self._hide()
             return
+        p = self.projector
+        projected = p is not None and p.layers and not p.flat
         if png is not None:
-            self.pic_sig = (gw, gh, bytes(codes), id(self.palette))
+            self.pic_sig = (gw, gh, bytes(codes), id(p.tint if projected else self.palette))
+        self.published_mode = None
+        if p is not None and p.auto and self.cfg['auto_label']:
+            self.published_mode = '3D' if projected else '2D'
         self.pic = (target.id, rect, box, mark)
         self._place(self.cur_box or box)
 
@@ -4805,6 +4944,10 @@ class Heatmap(object):
             c.visible = True
         elif c is not None:
             c.visible = False
+        if self.published_mode is not None:
+            self._place_mode(box, sw, sh)
+        elif self.mode_comp is not None:
+            self.mode_comp.visible = False
         if mark is None:
             self._hide_mark()
         else:
@@ -4813,6 +4956,49 @@ class Heatmap(object):
             m.position = (box[0] + (mark[0] - then[0]) * kx - MARK_SIZE / sw,
                           box[3] + (mark[1] - then[3]) * ky + MARK_SIZE / sh, MARK_Z)
             m.visible = True
+
+    def _mode_texture(self, mode):
+        if mode not in self.mode_textures:
+            font = self.panel.font()
+            if font is None:
+                return None
+            canvas = Canvas(32, 20, (16, 20, 25, 205))
+            colour = (97, 234, 207) if mode == '3D' else (246, 216, 144)
+            canvas.text(font, (32 - font.width(mode)) // 2, (20 - font.height) // 2,
+                        mode, colour)
+            name = 'hm_mode_%s_%d.png' % (mode, os.getpid())
+            with open(os.path.join(self.cache_dir, name), 'wb') as f:
+                f.write(canvas.png())
+            self.mode_textures[mode] = '%s/%s' % (self.cache_vfs, name)
+        return self.mode_textures[mode]
+
+    def _place_mode(self, box, sw, sh):
+        """Auto only. Label the published picture, not an unfinished pass."""
+        try:
+            tex = self._mode_texture(self.published_mode)
+            if tex is None:
+                return
+            c = self.mode_comp
+            if c is None:
+                S = GUI.Simple
+                c = S(tex)
+                c.materialFX = S.eMaterialFX.BLEND
+                c.widthMode = c.heightMode = S.eSizeMode.PIXEL
+                c.horizontalPositionMode = c.verticalPositionMode = S.ePositionMode.CLIP
+                c.horizontalAnchor = S.eHAnchor.LEFT
+                c.verticalAnchor = S.eVAnchor.TOP
+                c.width, c.height = 32, 20
+                GUI.addRoot(c)
+                self.mode_comp = c
+            elif c.textureName != tex:
+                c.textureName = tex
+            c.position = (max(-.99, min(1. - 72. / sw, box[0] - 72. / sw)),
+                          min(.99, max(-1. + 48. / sh, box[3])), MARK_Z)
+            c.visible = True
+        except Exception:
+            if 'mode-label' not in self.logged:
+                self.logged.add('mode-label')
+                log('auto label unavailable', traceback.format_exc())
 
     def _mark_texture(self):
         if self._mark_tex is None:
@@ -4850,6 +5036,9 @@ class Heatmap(object):
             self.mark_comp.visible = False
 
     def _hide(self):
+        self.published_mode = None
+        if self.mode_comp is not None:
+            self.mode_comp.visible = False
         if self.projector is not None and self.projector.target_id is not None:
             self.projector.clear()
             self.last_key = self.pic = None
@@ -4863,7 +5052,7 @@ class Heatmap(object):
         if not self.cfg['hide_covered'] or self.cover_failed:
             return False
         try:
-            return self.probes.covered(target, view.pos)
+            return self.probes.covered(target, view.pos, self.scene_cover)
         except Exception:
             self.probes.clear()
             self.cover_failed = True
@@ -5066,7 +5255,7 @@ class Heatmap(object):
         is inconclusive when the turret or a side is visible above a low wall."""
         wall = self._walls.get(eid)
         if wall is None or not 0.0 <= now - wall[0] < WALL_PERIOD:
-            blocked = _is_behind_wall(entity, view)
+            blocked = _is_behind_wall(entity, view, self.scene_cover)
             if blocked:
                 try:
                     space = BigWorld.player().spaceID
@@ -5082,7 +5271,7 @@ class Heatmap(object):
                         sample = Math.Vector3(*[lo[k] + (x[k] - lo[k]) * side +
                                                (y[k] - lo[k]) * height +
                                                (z[k] - lo[k]) * .5 for k in xrange(3)])
-                        if BigWorld.collideSegment(space, origin, sample, SCENE_FLAGS) is None:
+                        if self.scene_cover.trace(space, origin, sample) >= 0:
                             blocked = False
                             break
                 except Exception:
@@ -5448,7 +5637,10 @@ class Heatmap(object):
         # cover: the camera's line to a point of the armor against the static scene, as it stood
         # when the pass began (so no drift here: the scene does not move with the target)
         cover = bool(self.cfg['hide_covered']) and not self.cover_failed
-        scene, space = BigWorld.collideSegment if cover else None, BigWorld.player().spaceID
+        trace, space = self.scene_cover.trace, BigWorld.player().spaceID
+        kinetic = shell.kind in KINETIC_KINDS
+        loss = self.scene_cover.loss
+        light_cells = 0
         occluders = _occluders(target.id, view.pos, foot.center, foot.radius) if cover else []
         covered_code = COVERED if self.palette[COVERED + PEN][3:] != b'\x00' else None
         overlap = VehicleOverlap(done[0][6], view, grid) if done[0][6] else None
@@ -5602,15 +5794,17 @@ class Heatmap(object):
                 if (surface is not None and camera_part not in surface.samples
                         and self.projector.tint is None):
                     clipped = True    # decals alone cannot cover track geometry
-                hidden = False
+                hidden, crossed = False, 0
                 if cover and not clipped:
                     seen = t0 + d0 - COVER_GAP    # meters from the camera
                     if seen > 1.0:
                         cam_a = V3(cx + dx, cy + dy, cz + dz)
                         cam_b = V3(cx + dx * seen, cy + dy * seen, cz + dz * seen)
                         try:
-                            hidden = scene(space, cam_a, cam_b,
-                                           SCENE_FLAGS) is not None
+                            crossed = trace(space, cam_a, cam_b, kinetic)
+                            hidden = crossed < 0
+                            if crossed > 0:
+                                light_cells += 1
                         except Exception:
                             # the engine call is not what the scripts suggest: do without
                             cover = hidden = False
@@ -5632,9 +5826,10 @@ class Heatmap(object):
                 else:
                     # the point the camera sees, and the shot from the gun to it
                     hx, hy, hz = sx + dx * d0, sy + dy * d0, sz + dz * d0
+                    pp = max(0., full_pp - loss * crossed) if crossed > 0 else full_pp
                     code = _shot_at(target, collide, shot_origin, hx, hy, hz, drift,
                                     he_result, min_pp, max_pp, mats, get_mat,
-                                    full_pp, rules, lo, hi, plate_cache)
+                                    pp, rules, lo, hi, plate_cache)
                     if hidden:
                         code |= covered_code
                 codes[idx] = code
@@ -5704,7 +5899,10 @@ class Heatmap(object):
             except Exception:
                 self._projection_failed()
                 return
-        if screen_palette is not None and self._needs_png(codes, gw, gh):
+            if not images and screen_palette is not None:
+                # Only tracks in view: there is no projected layer to reinforce.
+                screen_palette = self.palette
+        if screen_palette is not None and self._needs_png(codes, gw, gh, screen_palette):
             out = []
             for _ in map_steps(codes, gw, gh, screen_palette, out):
                 if clock() > self.deadline:
@@ -5772,11 +5970,11 @@ class Heatmap(object):
             self.logged.add(kind)
             log('%s %d: %s grid %dx%d, %d cells outside the parts (%d of them by the last pass\'s '
                 'silhouette: %s), %d cells on armor, %d of them '
-                'behind cover, %s pen %.0f mm, %.1f ms of work in %d frames, %.2f s; a cell '
+                'behind cover, %d through light objects, %s pen %.0f mm, %.1f ms of work in %d frames, %.2f s; a cell '
                 'costs %.1f us'
                 % (kind, self.passes, target.typeDescriptor.type.name, gw, gh, outside_cells,
                    foot.skipped, foot.sil_note,
-                   hit_cells, covered_cells, shell.kind, full_pp, work * 1000.0, frames, took,
+                   hit_cells, covered_cells, light_cells, shell.kind, full_pp, work * 1000.0, frames, took,
                    self.cost * 1e6))
             if self.passes == 1:
                 log(self._resolution_text())
@@ -5852,6 +6050,15 @@ class Heatmap(object):
         self._background_busy = any(ov.job is not None or now >= ov.next_pass
                                     for pool in (self.secondaries, self.xrays)
                                     for ov in pool.itervalues())
+        try:
+            kinetic = player.getVehicleDescriptor().shot.shell.kind in KINETIC_KINDS
+        except Exception:
+            kinetic = False
+        if self.scene_cover.kinetic != kinetic:
+            self.scene_cover.kinetic = kinetic
+            self._walls.clear()
+            self._drop()
+            self._drop_secondaries()
         target = self._pick_target(player, now)
         if target is not None:
             scanned = self._scan.get(target.id) if self._scan_no == self.frame_no else None
@@ -6289,6 +6496,12 @@ class Heatmap(object):
         _save_config(self.root, cfg)
         self.res = resolution(cfg)
         self.palette = self._make_palette()
+        if (len(changes) == 1 and 'alpha' in changes and self.projector is not None
+                and not self.projector.flat and self.projector.layers):
+            # Keep the active 3D pass and attachments. Secondary maps are always 2D.
+            self._drop_secondaries()
+            self.panel.redraw()
+            return
         # what is on screen, and a pass under way, were made with the old settings
         self.job = None
         self.last_key = self.pic_sig = None
@@ -6374,6 +6587,7 @@ class Heatmap(object):
         log(self._resolution_text())
         self.palette = self._make_palette()
         self.in_battle = True
+        self.scene_cover.start()
         if self.cfg['render_mode'] != '2d':
             self._set_render_mode(self.cfg['render_mode'])
         self.battle_start = BigWorld.time()
@@ -6406,6 +6620,7 @@ class Heatmap(object):
 
     def on_battle_end(self):
         self.in_battle = False
+        self.scene_cover = SceneCover()
         if self.projector is not None:
             self._end_projection()
         if self.cfg.get('debug') and self.sil_notes:
@@ -6459,7 +6674,9 @@ class Heatmap(object):
         self.logged.clear()
         self.cover_failed = False
         self.grid = self.mark_uv = None
-        for name in ('comp', 'mark_comp'):
+        self.mode_textures.clear()
+        self.published_mode = None
+        for name in ('comp', 'mark_comp', 'mode_comp'):
             comp = getattr(self, name)
             if comp is not None:
                 try:
@@ -6518,14 +6735,14 @@ class CoverProbes(object):
         self.target_id, self.points = target_id, points
         self.blocked, self.next = [False] * len(points), 0
 
-    def covered(self, target, cam):
+    def covered(self, target, cam, cover):
         """Look at the next few points; whether most of them are behind cover now."""
         n = len(self.points)
         if not n or target.id != self.target_id:
             return False
         m = Math.Matrix(target.matrix)
         cx, cy, cz = cam
-        space, scene, V3 = BigWorld.player().spaceID, BigWorld.collideSegment, Math.Vector3
+        space, trace, V3 = BigWorld.player().spaceID, cover.trace, Math.Vector3
         for _ in xrange(min(n, COVER_PROBES_FRAME)):
             k = self.next
             self.next = (k + 1) % n
@@ -6537,9 +6754,8 @@ class CoverProbes(object):
                 self.blocked[k] = False
                 continue
             dx, dy, dz = dx / dist, dy / dist, dz / dist
-            self.blocked[k] = scene(space, V3(cx + dx, cy + dy, cz + dz),
-                                    V3(cx + dx * seen, cy + dy * seen, cz + dz * seen),
-                                    SCENE_FLAGS) is not None
+            self.blocked[k] = trace(space, V3(cx + dx, cy + dy, cz + dz),
+                                    V3(cx + dx * seen, cy + dy * seen, cz + dz * seen)) < 0
         return sum(self.blocked) >= COVER_HIDE * n
 
 

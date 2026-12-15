@@ -161,6 +161,16 @@ for sticker in attached(nodes):
     w, h, rgba = image_rgba(sticker.data)
     check(32 <= w == h <= 128 and any(bytearray(rgba[3::4])) and 0 in bytearray(rgba[3::4]),
           'part %d has a bounded transparent PNG with visible samples' % sticker.part)
+decal_palette, tint_palette = g.projector.colours[:], g.projector.tint[:]
+old_alpha, old_pic, old_layers = g.cfg['alpha'], g.pic, attached(nodes)
+g.apply_settings({'alpha': 0.})
+check(g.pic is old_pic and attached(nodes) == old_layers and g.comp.visible,
+      'dragging the 2D opacity slider keeps the active 3D picture attached')
+frames(100)
+check(g.projector.colours == decal_palette and ord(decal_palette[hm.PEN][3]) == 255 and
+      g.projector.tint == tint_palette and ord(g.palette[hm.PEN][3]) == 0,
+      'fully transparent 2D does not change decals or their 3D tint')
+g.apply_settings({'alpha': old_alpha})
 g.apply_settings({'projection_boost': 0.})
 frames(450)
 check(attached(nodes) and not g.comp.visible, 'zero boost leaves decals alone')
@@ -240,6 +250,10 @@ panel_png('panel_auto.png')
 g.panel.close()
 frames(500)
 check(g.projector.auto and not g.projector.flat and attached(nodes), 'no obstacle shows 3D')
+check(g.mode_comp.visible and g.mode_comp.textureName == g.mode_textures['3D'],
+      'published open target is labelled 3D')
+auto_tint = g.projector.tint[:]
+check(ord(auto_tint[hm.PEN][3]) == 166, 'custom 65% tint persists across battles')
 calls = FENCE['calls']
 frames(100)
 check(0 < FENCE['calls'] - calls <= 54, 'periodic detection is bounded on a parked target')
@@ -247,11 +261,32 @@ FENCE['active'] = True
 frames(450)
 check(g.projector.flat and not attached(nodes) and g.comp.visible and g.pic
       and PNGS[-1][0] == PNGS[-1][1], 'a visual-only fence gets a full 2D map')
+check(g.mode_comp.visible and g.mode_comp.textureName == g.mode_textures['2D'],
+      'published fence fallback is labelled 2D')
+g.apply_settings({'alpha': .25})
+frames(450)
+check(g.projector.flat and g.comp.visible and ord(g.palette[hm.PEN][3]) == 63 and
+      PNGS[-1][0] == PNGS[-1][1], 'automatic fallback uses the 2D slider')
 FENCE['active'] = False
 frames(15)
 check(g.projector.flat, 'no flicker through a short gap')
 frames(500)
 check(not g.projector.flat and attached(nodes), 'a clear view automatically restores decals')
+check(ord(g.projector.colours[hm.PEN][3]) == 255 and g.projector.tint == auto_tint,
+      'automatic return to 3D ignores the changed 2D slider')
+store_hit = proj.Surface.hit
+proj.Surface.hit = lambda *args: None   # no projectable surface (only tracks visible)
+g._drop()
+frames(450)
+check(not attached(nodes) and g.published_mode == '2D' and PNGS[-1][0] == PNGS[-1][1],
+      'a track-only view uses the full 2D palette and label')
+proj.Surface.hit = store_hit
+g.apply_settings({'alpha': old_alpha})
+frames(450)
+check(attached(nodes) and g.published_mode == '3D', 'projectable parts restore 3D')
+WALL['x'] = -.1
+frames(100)
+check(not g.projector.flat and attached(nodes), 'one occluded hull corner keeps 3D')
 WALL['x'] = .2
 frames(450)
 check(g.projector.flat and not attached(nodes) and g.comp.visible and g.pic is not None
@@ -261,12 +296,14 @@ frames(550)
 check(g.projector.flat and not attached(nodes) and g.pic is None and not g.comp.visible
       and enemy.id in g.xrays and g.xrays[enemy.id].comp.visible,
       'solid cover leaves only the enabled 2D silhouette, even on the primary')
+check(not g.mode_comp.visible, 'no label when the map itself is hidden')
 WALL['x'] = None
 frames(500)
 check(attached(nodes) and enemy.id not in g.xrays, 'no stale silhouette after cover')
 game.handleKeyEvent(shortcut)
 check(g.projector is None and saved()['render_mode'] == 'auto',
       'hotkey temporarily overrides the menu')
+check(not g.mode_comp.visible, 'manual mode hides the auto label')
 EVENTS.onAvatarBecomeNonPlayer()
 EVENTS.onAvatarReady()
 frames(500)
@@ -309,4 +346,12 @@ game.handleKeyEvent(PANEL_KEY)
 check(click(('reset',)) and saved()['render_mode'] == '2d' and g.projector is None
       and not attached(nodes), 'reset returns to saved 2D and drops layers')
 g.panel.close()
+cfg = saved()
+cfg.pop('auto_label')
+cfg['projection_boost'] = .65
+json.dump(cfg, open(CONFIG, 'w'))
+check(hm._load_config(ROOT)['projection_boost'] == .20, 'migrate the 1.24 default tint once')
+cfg['projection_boost'] = .35
+json.dump(cfg, open(CONFIG, 'w'))
+check(hm._load_config(ROOT)['projection_boost'] == .35, 'keep manually adjusted tint')
 finish()

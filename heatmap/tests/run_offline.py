@@ -18,7 +18,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PARTS = ('core', 'settings', 'panel', 'visible', 'xray', 'threat', 'spot', 'front', 'cover', 'passes',
-         'textures', 'projection')
+         'textures', 'projection', 'destructibles')
 
 
 def shown(line, verbose):

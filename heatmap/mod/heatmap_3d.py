@@ -161,8 +161,10 @@ class Projector(object):
         # For display, also include visual blockers such as light fences.
         # This broader query NEVER decides which cells the player can see.
         origin = Math.Vector3(*view.pos)
+        self.reason = 'missing geometry'
         if len(corners) < 16:
             return True
+        total = blocked = visual = 0
         for part, x, y, z in PROBES:
             base = part * 8
             if base + 8 > len(corners):
@@ -170,9 +172,18 @@ class Projector(object):
             a, b, c, d = (corners[base + k] for k in (0, 4, 2, 1))
             point = Math.Vector3(*[a[i] + x * (b[i] - a[i]) + y * (c[i] - a[i])
                                    + z * (d[i] - a[i]) for i in xrange(3)])
-            if BigWorld.collideSegment(self.space, origin, point, 0) is not None:
-                return True
-        return False
+            total += 1
+            hit = BigWorld.collideSegment(self.space, origin, point, 0)
+            if hit is None:
+                continue
+            blocked += 1
+            # A solid hill that hides one lower corner should not flatten
+            # the visible turret. A thin fence needs the screen renderer.
+            if (71 <= getattr(hit, 'matKind', -1) <= 86 or
+                    BigWorld.collideSegment(self.space, origin, point, 128) is None):
+                visual += 1
+        self.reason = '%d/%d blocked, %d light or visual' % (blocked, total, visual)
+        return visual >= 2 or blocked * 3 >= total * 2
 
     def select(self, target_id, corners, view, now):
         """Auto renderer. Run even when a stationary map needs no new rays."""
@@ -189,6 +200,7 @@ class Projector(object):
                 blocked = self._obstacle(corners, view)
             except Exception as error:
                 self.probe_failed = True
+                self.reason = 'probe unavailable'
                 self.log('auto probe failed, using 2D: %s' % error)
         if blocked:
             self.hold_until = now + CLEAR_DELAY
@@ -196,7 +208,8 @@ class Projector(object):
         changed = flat != self.flat
         self.flat = flat
         if changed or changed_target:
-            self.log('auto map: %s for %s' % ('2D' if flat else '3D', target_id))
+            self.log('auto map: %s for %s (%s)' %
+                     ('2D' if flat else '3D', target_id, self.reason))
         return changed
 
     def begin(self, target, view, step):

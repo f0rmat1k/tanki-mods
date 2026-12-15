@@ -72,7 +72,8 @@ check(xr_ov.pic_sig[2] != xr_rows, 'a new xray is published after a turn')
 check(enemy.id not in g.xrays, 'primary target has no xray (heatmap instead)')
 # move enemy out from behind the wall: xray overlay goes away
 WALL['x'] = None
-frames(10)
+# The last cached wall probe may have run just before the change.
+frames(int(hm.WALL_PERIOD / .01) + 2)
 check(enemy4.id not in g.xrays, 'enemy no longer behind wall: no xray')
 
 # xray by key: only when held
