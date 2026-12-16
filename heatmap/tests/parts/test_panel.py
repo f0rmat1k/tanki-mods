@@ -19,6 +19,16 @@ check(comp.visible and len(ROOTS) == 1, 'map on screen before the panel')
 check(game.handleKeyEvent(PANEL_KEY) is True and g.panel.visible and len(ROOTS) == 2,
       'Ctrl+Shift+G opens the panel in battle')
 panel_png('panel_battle.png')
+font = g.panel.font()
+version = u'v%s' % hm.__version__
+x = hm.P_PAD + font.width(u'Тепловая карта пробития') + 10
+expected = hm.Canvas(font.width(version), hm.P_HEADER, hm.P_HEADER_BG)
+expected.text(font, 0, (hm.P_HEADER - font.height) // 2, version, hm.P_VALUE)
+pw, ph, px = image_rgba(open(os.path.join(OUT, 'panel_battle.png'), 'rb').read())
+check(x + expected.w < pw - 34 and all(
+    px[(y * pw + x)*4:(y * pw + x + expected.w)*4] ==
+    expected.px[y*expected.w*4:(y+1)*expected.w*4] for y in xrange(hm.P_HEADER)),
+    'panel header displays the running mod version beside the title, clear of the close button')
 STATE.target = None
 frames(300)
 check(comp.visible and g.target is enemy, 'map held on the target while the panel is open')

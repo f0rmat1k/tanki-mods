@@ -108,7 +108,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.27.0'
+__version__ = '1.28.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -1829,7 +1829,9 @@ def render_panel(cfg, res, font, measured=None):
         return percent
 
     c.rect(0, 0, W, P_HEADER, P_HEADER_BG)
-    c.text(font, PAD, mid(0, P_HEADER), u'Тепловая карта пробития', P_TEXT)
+    title = u'Тепловая карта пробития'
+    c.text(font, PAD, mid(0, P_HEADER), title, P_TEXT)
+    c.text(font, PAD + width(title) + 10, mid(0, P_HEADER), u'v%s' % __version__, P_VALUE)
     close = (W - 34, 6, W - 8, P_HEADER - 6)
     c.box(close, P_BUTTON, P_EDGE)
     c.sign(close, 'x', P_TEXT)
@@ -4666,6 +4668,15 @@ class SpotLight(object):
 
 TEXTURE_WAIT = 0.12       # seconds before giving up on a background load
 TEXTURE_LIMIT = 4         # bound outstanding requests even while changing targets rapidly
+TEXTURE_RETRY = (2.0, 4.0)  # seconds until each of two recovery attempts per battle
+TEXTURE_SLOW = 0.020      # report individual GUI binds this long when debugging
+TICK_SLOW = 0.100         # distinguish work inside a callback from delayed delivery
+
+
+def _texture_time(timestamp):
+    """Local time in the format of python.log, down to milliseconds."""
+    seconds, ms = divmod(int(round(timestamp * 1000)), 1000)
+    return '%s.%03d' % (time.strftime('%H:%M:%S', time.localtime(seconds)), ms)
 
 
 class TextureRequest(object):
@@ -4694,6 +4705,8 @@ class Heatmap(object):
         self.files = []           # PNGs written and not yet removed, oldest first
         self._loading = {}        # filename -> TextureRequest, including cancelled reads
         self._bg_failed = False
+        self._bg_tries = 0
+        self._bg_retry_at = 0.0
         self._bg_maps = 0
         self._warmup = None
         self._icons = []
@@ -4750,6 +4763,7 @@ class Heatmap(object):
         self.base_dt = None
         self.mod_time = 0.0       # seconds the mod took in the last frame
         self.last_frame = None
+        self._tick_due = None
         self.measured = {}        # see render_panel
         self.report = 0           # passes the open panel still wants to show the numbers of
         self.panel = Panel(self)
@@ -4857,6 +4871,16 @@ class Heatmap(object):
                 except OSError:
                     pass
 
+    def _pause_preloads(self, reason):
+        self._bg_failed = True
+        if self._bg_tries < len(TEXTURE_RETRY):
+            delay = TEXTURE_RETRY[self._bg_tries]
+            self._bg_retry_at = time.clock() + delay
+            retry = 'retry after %.0f s and an empty queue' % delay
+        else:
+            retry = 'no more retries this battle'
+        log('texture preload: %s, using direct loading, %s' % (reason, retry))
+
     def _display_map(self, overlay, prefix, png, keep):
         """Preload a unique file without blocking a frame. Only the original job may
         attach it, so switching targets, hiding and leaving battle cancel publication."""
@@ -4867,8 +4891,7 @@ class Heatmap(object):
         while loader and not self._bg_failed and len(self._loading) >= TEXTURE_LIMIT:
             if time.clock() >= until:
                 # All slots could be abandoned requests with no callback.
-                self._bg_failed = True
-                log('texture preload queue stalled, using direct loading')
+                self._pause_preloads('queue stalled')
                 break
             yield
             self._reap_loads()
@@ -4884,13 +4907,25 @@ class Heatmap(object):
             ResMgr.purge(tex)
         except Exception:
             pass
-        if loader and not self._bg_failed:
+        # Test recovery with one real picture. Keep the others on the direct path
+        # until this job succeeds. A missing callback keeps the queue nonempty.
+        retry = (self._bg_failed and self._bg_tries < len(TEXTURE_RETRY)
+                 and not self._loading and started >= self._bg_retry_at)
+        preloaded = False
+        if loader and (not self._bg_failed or retry):
+            if retry:
+                # Count even cancelled probes. A late callback only frees a slot.
+                self._bg_tries += 1
+                if self._bg_tries < len(TEXTURE_RETRY):
+                    self._bg_retry_at = started + TEXTURE_RETRY[self._bg_tries]
             request = TextureRequest()
             self._loading[name] = request
             try:
+                error = None
                 try:
                     loader([tex], request.loaded)
-                except Exception:
+                except Exception as exc:
+                    error = type(exc).__name__
                     request.done = True
                 queued = time.clock()
                 while not request.done and time.clock() - queued < TEXTURE_WAIT:
@@ -4898,16 +4933,20 @@ class Heatmap(object):
                 # Exclude idle frames from the main-thread cost.
                 started += time.clock() - queued
                 if request.resources is None or getattr(request.resources, 'failedIDs', ()):
-                    if not self._bg_failed:
-                        log('texture preload unavailable or timed out, using direct loading')
-                    self._bg_failed = True
+                    if retry or not self._bg_failed:
+                        reason = error or ('timeout' if not request.done else 'resource rejected')
+                        self._pause_preloads('%s, %s' % (name, reason))
                     if not request.done:
                         # Do not bind or unlink a file the loader might still be reading.
                         for _ in self._display_map(overlay, prefix, png, keep):
                             yield
                         return
                 else:
+                    preloaded = True
                     self._bg_maps += 1
+                    if retry:
+                        self._bg_failed = False
+                        log('texture preload restored on attempt %d: %s' % (self._bg_tries, name))
                 del self._loading[name]
             finally:
                 # A cancelled generator must never retain an engine resource after battle.
@@ -4921,11 +4960,20 @@ class Heatmap(object):
                 os.remove(os.path.join(self.cache_dir, files.pop(0)))
             except OSError:
                 pass
+        creating = overlay.comp is None
         loading = time.clock()
         overlay._component(tex)
         done = time.clock()
         if done - started > self._texture_peak:
             self._texture_peak, self._texture_load = done - started, done - loading
+        elapsed = done - loading
+        if elapsed >= TEXTURE_SLOW and self.cfg['debug']:
+            end = time.time()
+            log('slow texture bind: %s-%s, %.2f ms, frame %d, %s %s %s, %s (%d bytes)'
+                % (_texture_time(end - elapsed), _texture_time(end), elapsed * 1e3,
+                   self.frame_no, {'': 'primary', 's': 'secondary', 'xr': 'xray'}.get(prefix, prefix),
+                   'create' if creating else 'replace', 'preloaded' if preloaded else 'direct',
+                   name, len(png)))
 
     # ---- picture ----
 
@@ -6554,11 +6602,19 @@ class Heatmap(object):
                 delay = self._frame()
             finally:
                 self._frame_corners = None
-            self.mod_time = time.clock() - started
+            finished = time.clock()
+            self.mod_time = finished - started
+            if self.cfg['debug']:
+                late = max(0., started - self._tick_due) if self._tick_due is not None else 0.
+                if late >= TICK_SLOW or self.mod_time >= TICK_SLOW:
+                    log('slow tick: frame %d, callback late %.2f ms, inside heatmap %.2f ms'
+                        % (self.frame_no, late * 1e3, self.mod_time * 1e3))
+            self._tick_due = finished + delay
             self.errors = 0
             if delay:
                 self.last_frame = None    # not called every frame: no frame time to measure
         except Exception:
+            self._tick_due = None
             self.errors += 1
             if self.errors <= 3:
                 log('frame failed', traceback.format_exc())
@@ -6736,6 +6792,8 @@ class Heatmap(object):
         self.battle_start = BigWorld.time()
         self._bg_maps = 0
         self._bg_failed = False
+        self._bg_tries = 0
+        self._bg_retry_at = 0.0
         self._warmup = self._icon_textures()
         self._warm_after = self.battle_start
         self.front.cast_at = self.battle_start
@@ -6763,6 +6821,7 @@ class Heatmap(object):
 
     def on_battle_end(self):
         self.in_battle = False
+        self._tick_due = None
         self.scene_cover = SceneCover()
         if self.projector is not None:
             self._end_projection()

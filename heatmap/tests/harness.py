@@ -40,8 +40,12 @@ _QUIET = [PART != 'core']     # the checks below run in every part, but are show
 MOD_DIR = os.path.join(os.path.dirname(HERE), 'mod')
 OUT = os.path.join(HERE, 'out')
 FONT_FILE = os.path.join(os.path.dirname(HERE), 'build', 'font.bin')
-if not os.path.isdir(OUT):
+try:
     os.makedirs(OUT)
+except OSError:
+    # All parts share the output directory and can create it at the same time.
+    if not os.path.isdir(OUT):
+        raise
 TEMP = tempfile.mkdtemp(prefix='heatmap_test_')
 ROOT = os.path.join(TEMP, '\xd2\xe0\xed\xea\xe8')   # a Cyrillic game folder
 CACHE = os.path.join(ROOT, 'res_mods', '1.46.0.0', 'mods', 'heatmap_cache')
