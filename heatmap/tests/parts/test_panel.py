@@ -37,6 +37,32 @@ old_sig = g.pic_sig
 check(click(('step', 'fire_line_alpha', 5)) and saved()['fire_line_alpha'] == 0.6
       and g.cfg['alpha'] == 0.5 and g.pic_sig == old_sig and comp.visible,
       'counter line transparency has its own buttons and leaves the map in place')
+check(hm.line_width({}) == g.cfg['fire_line_width'] == saved()['fire_line_width'] == 6,
+      'old settings gain 6 px lines at 1080p')
+for raw, wanted in ((None, 6), (False, 6), ({}, 6), ('bad', 6), (float('nan'), 6),
+                    ('Infinity', 6), (10 ** 400, 6), ('8.7', 9), (0, 1), (100, 12)):
+    with open(CONFIG, 'w') as f:
+        json.dump(dict(g.cfg, fire_line_width=raw), f)
+    repaired = hm._load_config(ROOT)
+    assert hm.line_width({'fire_line_width': raw}) == repaired['fire_line_width'] == wanted
+    assert saved()['fire_line_width'] == wanted and type(saved()['fire_line_width']) is int
+check(click(('step', 'fire_line_width', 1)) and saved()['fire_line_width'] == 7 and
+      click(('step', 'fire_line_width', -1)) and saved()['fire_line_width'] == 6,
+      'width buttons step by one pixel after normalizing the settings file')
+width_slider = next(a for r, a in g.panel.hits if a[:2] == ('slider', 'fire_line_width'))
+HELD.add(256)
+check(click(width_slider, at=0.01) and saved()['fire_line_width'] == 1, 'minimum width is 1 px')
+x = g.panel.rect[0] + width_slider[2] + (width_slider[3] - width_slider[2]) * 1.15
+CURSOR.position = (x / 960.0 - 1.0, CURSOR.position[1])
+frames(3)
+HELD.clear()
+frames(2)
+check(g.panel.slider is None and saved()['fire_line_width'] == 12 and
+      click(('step', 'fire_line_width', 1)) and g.cfg['fire_line_width'] == 12,
+      'dragging beyond the width track and clicking plus both stop at 12 px')
+check(g.cfg['fire_line_alpha'] == 0.6 and g.cfg['alpha'] == 0.5 and g.target is enemy
+      and g.pic_sig == old_sig and not PUBLISHED and comp.visible,
+      'width changes preserve the target, map and both transparency values')
 check(click(('step', 'alpha', 5)) is True and g.cfg['alpha'] == 0.45 and saved()['alpha'] == 0.45,
       'transparency + : 50%% -> 55%% (alpha %r), saved' % g.cfg['alpha'])
 frames(600)
@@ -325,6 +351,7 @@ check(click(('toggle', 'enabled')) is True and not g.cfg['enabled'] and not comp
 panel_png('panel_off.png')
 check(click(('reset',)) is True and g.cfg['enabled'] and g.cfg['alpha'] == 0.5
       and g.cfg['fire_line_alpha'] == hm.DEFAULTS['fire_line_alpha']
+      and saved()['fire_line_width'] == g.cfg['fire_line_width'] == 6
       and g.res[6] == 5 and g.cfg['hide_covered']
       and not g.cfg['show_allies'] and not g.cfg['show_all_visible'],
       'defaults button')
@@ -363,6 +390,8 @@ check(game.handleKeyEvent(key) is False, 'Ctrl+Shift+H does nothing in the hanga
 check(game.handleKeyEvent(PANEL_KEY) is True and g.panel.visible, 'panel opens in the hangar')
 check(click(('step', 'alpha', -5)) is True and g.cfg['alpha'] == 0.55 and saved()['alpha'] == 0.55,
       'transparency - in the hangar')
+check(click(width_slider, at=0.73) and saved()['fire_line_width'] == 9,
+      'the width slider in the hangar stores a whole number of pixels')
 check(click(q_slider(), at=3.0 / 9.0) and saved()['quality'] == 4, 'the quality slider in the hangar')
 check(click(('render_mode', 'auto')) and saved()['render_mode'] == 'auto'
       and g.projector is None, 'hangar saves auto without touching the 3D scene')
@@ -371,7 +400,8 @@ check(click(('render_mode', '2d')) and saved()['render_mode'] == '2d',
 panel_png('panel_hangar.png')
 STATE.player = avatar
 EVENTS.onAvatarReady()
-check(not g.panel.visible and g.res[6] == 4 and g.cfg['alpha'] == 0.55,
+check(not g.panel.visible and g.res[6] == 4 and g.cfg['alpha'] == 0.55
+      and g.cfg['fire_line_width'] == 9,
       'hangar settings are used in the next battle')
 STATE.target = enemy
 frames(600)
