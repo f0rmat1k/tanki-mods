@@ -24,7 +24,10 @@ frames(300)
 check(comp.visible and g.target is enemy, 'map held on the target while the panel is open')
 del PUBLISHED[:]
 old_sig = g.pic_sig
-check(click(('step', 5)) is True and g.cfg['alpha'] == 0.45 and saved()['alpha'] == 0.45,
+check(click(('step', 'fire_line_alpha', 5)) and saved()['fire_line_alpha'] == 0.6
+      and g.cfg['alpha'] == 0.5 and g.pic_sig == old_sig and comp.visible,
+      'counter line transparency has its own buttons and leaves the map in place')
+check(click(('step', 'alpha', 5)) is True and g.cfg['alpha'] == 0.45 and saved()['alpha'] == 0.45,
       'transparency + : 50%% -> 55%% (alpha %r), saved' % g.cfg['alpha'])
 frames(600)
 check(PUBLISHED and g.pic_sig != old_sig,
@@ -311,6 +314,7 @@ check(click(('toggle', 'enabled')) is True and not g.cfg['enabled'] and not comp
       'off from the panel hides the map')
 panel_png('panel_off.png')
 check(click(('reset',)) is True and g.cfg['enabled'] and g.cfg['alpha'] == 0.5
+      and g.cfg['fire_line_alpha'] == hm.DEFAULTS['fire_line_alpha']
       and g.res[6] == 5 and g.cfg['hide_covered']
       and not g.cfg['show_allies'] and not g.cfg['show_all_visible'],
       'defaults button')
@@ -347,7 +351,7 @@ class PlayerAccount(object):
 avatar, STATE.player = STATE.player, PlayerAccount()
 check(game.handleKeyEvent(key) is False, 'Ctrl+Shift+H does nothing in the hangar')
 check(game.handleKeyEvent(PANEL_KEY) is True and g.panel.visible, 'panel opens in the hangar')
-check(click(('step', -5)) is True and g.cfg['alpha'] == 0.55 and saved()['alpha'] == 0.55,
+check(click(('step', 'alpha', -5)) is True and g.cfg['alpha'] == 0.55 and saved()['alpha'] == 0.55,
       'transparency - in the hangar')
 check(click(q_slider(), at=3.0 / 9.0) and saved()['quality'] == 4, 'the quality slider in the hangar')
 check(click(('render_mode', 'auto')) and saved()['render_mode'] == 'auto'

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Opt-in scene projection for the primary map. Python 2.7, client 1.47.
+"""Scene projection for visible vehicle maps. Python 2.7, client 1.47.
 
 The client uses StickerModel to put a PNG from memory on a vehicle part. We
 create separate sticker models, never editing the vehicle's own decorations.
@@ -16,7 +16,6 @@ PLANE_PROJECTION = 32   # VehicleStickers.StickerAttributes.IS_PLANE_PROJECTION
 MAX_SIDE = 128
 MARGIN = 0.25          # extend the projection segment past the sampled surface
 PROBE_PERIOD = 0.12
-CLEAR_DELAY = 0.32     # avoid repeated switches at fence gaps and cover edges
 # Interior of the hull and turret, in fractions along each bounding box axis.
 PROBES = ((1, .5, .56, .5), (2, .5, .67, .5),
           (1, .18, .45, .5), (1, .82, .45, .5),
@@ -30,6 +29,7 @@ class Surface(object):
     def __init__(self, target, view, step):
         self.view = view
         self.step = step
+        self.gaps = []
         self.samples = {}
         self.inverse = {}
         compound = target.appearance.compoundModel
@@ -44,10 +44,21 @@ class Surface(object):
         if 1 not in self.inverse:
             raise ValueError('missing hull node')
 
-    def hit(self, part, index, nx, ny, z):
-        hits = self.samples.get(part)
-        if hits is not None:
-            hits.append((index, nx * z, ny * z, z))
+    def hit(self, part, index, nx, ny, z, obscured=False):
+        # A cell goes to exactly one layer, never to a full-screen duplicate.
+        if obscured:
+            self.gaps.append(index)
+        elif part in self.samples:
+            self.samples[part].append((index, nx * z, ny * z, z))
+
+    def patches(self, codes):
+        """Sparse screen layer. Use the final codes, including overlap seams."""
+        if not self.gaps:
+            return None
+        cells = bytearray(len(codes))
+        for index in self.gaps:
+            cells[index] = codes[index]
+        return cells
 
     def _point(self, inv, x, y, z):
         v = self.view
@@ -151,69 +162,98 @@ class Projector(object):
         self.layers = {}
         self.updates = 0
         self.peak = 0.0
-        self.auto = self.flat = False
-        self.probe_id = None
-        self.next_probe = self.hold_until = 0.
+        self.auto = False
+        self.probe_id = self.probe_mask = None
+        self.next_probe = 0.
         self.probe_failed = False
+        self.trace_failed = False
+        self.failed_id = None
+        self.retry_at = 0.
 
-    def _obstacle(self, corners, view):
-        # A shot visibility test skips TRIANGLE_PROJECTILENOCOLLIDE (128).
-        # For display, also include visual blockers such as light fences.
-        # This broader query NEVER decides which cells the player can see.
-        origin = Math.Vector3(*view.pos)
-        self.reason = 'missing geometry'
-        if len(corners) < 16:
+    def secondary(self):
+        peer = Projector(self.log)
+        peer.auto = self.auto
+        peer.colours = self.colours
+        return peer
+
+    def handoff(self, peer):
+        """Move live decals with the vehicle when it gains or loses focus.
+        No duplicate node attachments, engine calls or sharing of active jobs."""
+        assert not peer.layers and self.space == peer.space
+        peer.target_id, self.target_id = self.target_id, None
+        peer.layers, self.layers = self.layers, {}
+        peer.probe_id, self.probe_id = self.probe_id, None
+        peer.probe_mask, self.probe_mask = self.probe_mask, None
+        peer.next_probe = self.next_probe
+
+    def _visual(self, a, b):
+        try:
+            return BigWorld.collideSegment(self.space, a, b, 0) is not None
+        except Exception as error:
+            self.probe_failed = True
+            self.log('visual probe unavailable, using physical cover: %s' % error)
             return True
-        total = blocked = visual = 0
-        for part, x, y, z in PROBES:
+
+    def cell(self, cover, a, b, kinetic):
+        # Mask 0 includes the physical scene (128) and visual-only objects.
+        # On an open ray there is no second engine call.
+        if not self.probe_failed and not self._visual(a, b):
+            return 0, False
+        crossed = cover.trace(self.space, a, b, kinetic)
+        return crossed, crossed > 0 or (crossed == 0 and not self.probe_failed)
+
+    def changed(self, target_id, corners, view, now, cover):
+        """Revisit stationary scenery. Probes can request a new grid but never
+        change renderer or discard decals on the strength of a few samples."""
+        if self.failed_id == target_id and now >= self.retry_at:
+            self.failed_id = None
+            return True
+        same = target_id == self.probe_id
+        if self.trace_failed or (same and now < self.next_probe):
+            return False
+        self.next_probe = now + PROBE_PERIOD
+        visual = not self.probe_failed
+        origin = Math.Vector3(*view.pos)
+        mask = 0
+        for bit, (part, x, y, z) in enumerate(PROBES):
             base = part * 8
             if base + 8 > len(corners):
                 continue
             a, b, c, d = (corners[base + k] for k in (0, 4, 2, 1))
             point = Math.Vector3(*[a[i] + x * (b[i] - a[i]) + y * (c[i] - a[i])
                                    + z * (d[i] - a[i]) for i in xrange(3)])
-            total += 1
-            hit = BigWorld.collideSegment(self.space, origin, point, 0)
-            if hit is None:
-                continue
-            blocked += 1
-            # A solid hill that hides one lower corner should not flatten
-            # the visible turret. A thin fence needs the screen renderer.
-            if (71 <= getattr(hit, 'matKind', -1) <= 86 or
-                    BigWorld.collideSegment(self.space, origin, point, 128) is None):
-                visual += 1
-        self.reason = '%d/%d blocked, %d light or visual' % (blocked, total, visual)
-        return visual >= 2 or blocked * 3 >= total * 2
-
-    def select(self, target_id, corners, view, now):
-        """Auto renderer. Run even when a stationary map needs no new rays."""
-        changed_target = target_id != self.probe_id
-        if not changed_target and now < self.next_probe:
-            return False
-        if changed_target:
-            self.probe_id = target_id
-            self.hold_until = 0.
-        self.next_probe = now + PROBE_PERIOD
-        blocked = True
-        if not self.probe_failed:
             try:
-                blocked = self._obstacle(corners, view)
-            except Exception as error:
-                self.probe_failed = True
-                self.reason = 'probe unavailable'
-                self.log('auto probe failed, using 2D: %s' % error)
-        if blocked:
-            self.hold_until = now + CLEAR_DELAY
-        flat = blocked or now < self.hold_until
-        changed = flat != self.flat
-        self.flat = flat
-        if changed or changed_target:
-            self.log('auto map: %s for %s (%s)' %
-                     ('2D' if flat else '3D', target_id, self.reason))
-        return changed
+                crossed, patch = self.cell(cover, origin, point, cover.kinetic)
+            except Exception:
+                self.trace_failed = True
+                return True
+            # A solid obstruction can appear behind a visual-only fence
+            # while the broad collision mask remains exactly the same.
+            state = 0 if crossed < 0 else (2 + crossed if patch else 1)
+            mask |= state << (3 * bit)
+        changed = same and self.probe_mask != mask
+        self.probe_id, self.probe_mask = target_id, mask
+        # If the visual mask is unavailable, physical traces still notice a
+        # disappearing destructible on a completely stationary target.
+        return changed or (visual and self.probe_failed)
+
+    def unavailable(self, target_id, error):
+        self.clear()
+        self.failed_id = target_id
+        self.retry_at = BigWorld.time() + 2.
+        self.log('vehicle %s: temporary 2D fallback: %s' % (target_id, error))
 
     def begin(self, target, view, step):
-        return Surface(target, view, step)
+        if not self.auto:
+            return Surface(target, view, step)
+        if self.failed_id == target.id and BigWorld.time() < self.retry_at:
+            return None
+        try:
+            self.failed_id = None
+            return Surface(target, view, step)
+        except Exception as error:
+            self.unavailable(target.id, error)
+            return None
 
     def _live(self):
         player = BigWorld.player()

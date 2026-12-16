@@ -15,6 +15,27 @@ check(0 < n <= hm.COVER_PROBES and g.probes.target_id == enemy.id,
       'the pass left %d points of its open armor to follow' % n)
 check(g.cover_drops == 0, 'in the open: the map is never dropped')
 
+class CountTransforms(object):
+    def __init__(self):
+        self.calls = 0
+        self.matrix = translate(2., -4., 7.)
+
+    def applyPoint(self, point):
+        self.calls += 1
+        return self.matrix.applyPoint(point)
+
+
+for count in (0, 1, hm.COVER_PROBES, hm.COVER_PROBES + 1, 2757):
+    inv = CountTransforms()
+    probes = hm.CoverProbes()
+    points = [Vector3(i, i * .25, -i) for i in xrange(count)]
+    probes.set(enemy.id, points, inv)
+    keep = min(count, hm.COVER_PROBES)
+    expected = [inv.matrix.applyPoint(points[k * count // keep]) for k in xrange(keep)]
+    check(len(probes.points) == inv.calls == keep and
+          all((a - b).length == 0 for a, b in zip(probes.points, expected)),
+          'from %d open samples transform only the same %d probes' % (count, keep))
+
 # the house now stands between the camera and all of the target
 WALL['x'] = 100.0
 calls = WALL['calls']

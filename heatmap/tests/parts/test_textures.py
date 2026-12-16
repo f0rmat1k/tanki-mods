@@ -21,7 +21,7 @@ for k in xrange(370):
 warm = [c.textureName for c in g._icons]
 check(warm and max(bursts) == 1 and not any(c in ROOTS for c in g._icons),
       'warmup is spread across quiet ticks and leaves no visible icons')
-check(g.spot._number_texture(1, 1.)[0] in warm and g.spot._line_texture(hm.count_rgb(1)) in warm
+check(g.spot._number_texture(1, 1.)[0] in warm and g.spot._line_texture() in warm
       and g.threats._texture('gold') in warm,
       'the first count, line and threat marker are resident before spotting')
 

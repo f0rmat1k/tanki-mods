@@ -67,6 +67,14 @@ use_map('open_field', [])
 g.cfg['debug'] = True
 # the heatmap off: the light does without it, and the rays counted below are the light's
 g.apply_settings({'spot_light': True, 'fire_count': True, 'enabled': False})
+for bad in ('not a number', None, {}, 'NaN', 'Infinity', 10 ** 400):
+    with open(CONFIG, 'w') as f:
+        json.dump(dict(g.cfg, fire_line_alpha=bad), f)
+    repaired = hm._load_config(ROOT)
+    assert repaired['fire_line_alpha'] == saved()['fire_line_alpha'] == hm.DEFAULTS['fire_line_alpha']
+    assert hm.transparency({'fire_line_alpha': bad}, 'fire_line_alpha') == 35
+check(hm.render_panel(repaired, g.res, g.panel.font())[0],
+      'invalid counter opacity in the file is repaired and the panel stays usable')
 
 
 def light():
@@ -222,35 +230,68 @@ check(arrow() is None, 'facing it again: no arrow')
 
 # ---- lines remain with or without the turn arrow ----
 def lines():
-    """(x, top, w, h) in pixels of the lines on the screen."""
-    out = []
-    for c in g.spot.line_comps:
-        if c.visible:
-            out.append(((c.position[0] + 1.0) / 2.0 * 1920, (1.0 - c.position[1]) / 2.0 * 1080,
-                        c.width, c.height))
-    return out
+    return [c for c in g.spot.line_comps if c.visible]
+
+
+def has_line(c, start, end):
+    """Interpolate the actual quad's UVs at both ends, its middle and both stroke edges."""
+    x, y = (c.position[0] + 1.0) * 960, (1.0 - c.position[1]) * 540
+    x0, y0 = start
+    x1, y1 = end
+    if (abs(x + c.width / 2.0 - (x0 + x1) / 2.0) > .01 or
+            abs(y + c.height / 2.0 - (y0 + y1) / 2.0) > .01):
+        return False
+    a, b, d, e = [pair[0] for pair in c.mapping]
+    if abs(a + d - b - e) > 1e-6:
+        return False
+
+    def offset(px, py):
+        u = a + (e - a) * (px - x) / c.width + (b - a) * (py - y) / c.height
+        return abs(u - 0.5) * hm.LINE_TEX_WIDTH
+
+    mx, my = (x0 + x1) * 0.5, (y0 + y1) * 0.5
+    radius = hm.LINE_WIDTH * 0.5 / math.hypot(x1 - x0, y1 - y0)
+    nx, ny = (y1 - y0) * radius, (x0 - x1) * radius
+    return (max(offset(x0, y0), offset(x1, y1), offset(mx, my)) < .01 and
+            abs(offset(mx + nx, my + ny) - 1.) < .01 and abs(offset(mx - nx, my - ny) - 1.) < .01)
+
+
+tw, th, rgba = image_rgba(hm.line_png()[0])
+check(tw == hm.LINE_TEX_WIDTH and all(row == '\x00' * (tw // 2 - 1) + '\xff\xff' +
+      '\x00' * (tw // 2 - 1) for row in (rgba[y*tw*4+3:(y+1)*tw*4:4] for y in range(th))),
+      'the shared texture contains exactly two opaque columns in the middle')
 
 
 check(lines() and g.spot.lines_on and arrow() is None, 'in the central area: lines without arrow')
 STATE.cam = look_at((0.0, 6.0, -12.0), (0.0, 1.5, 250.0))
 frames(5)
 ls = lines()
-check(len(ls) == 1 and abs(ls[0][0] + ls[0][2] * 0.5 - 960) < 1 and
-      abs(ls[0][1] - 540) < 1 and abs(ls[0][1] + ls[0][3] - g.spot.count_top[1]) < 3,
+check(len(ls) == 1 and has_line(ls[0], g.spot.count_top, (960., 540.)),
       'exactly on the crosshair: one vertical line to the top of the number')
+previous_mapping = ls[0].mapping
+frames(5)
+check(ls[0].mapping is previous_mapping, 'the GUI is untouched while line endpoints stand still')
+check(hm.line_layout((960, 540), 960, 540, 1920, 1080, 3) is None and
+      hm.line_layout((960, 540), 960, 2080, 1920, 1080, 3)[3] == 543 and
+      hm.line_layout((960, 540), 960, -2000, 1920, 1080, 3)[3] == 543,
+      'zero length is skipped and vertical lines clip at the top and bottom')
 other = Vehicle(73, 2, (-30.0, 0.0, 250.0), 0.0)
 other.typeDescriptor.turret = Obj(circularVisionRadius=400.0)
 ENTITIES[other.id] = other
 spotter.matrix.translation = (30.0, 0.0, 250.0)
 settle()
 ls = lines()
-check(in_line() == 2 and arrow() is None and len(ls) == 3 and
-      min(ls[1][0], ls[2][0]) < 960 < max(ls[1][0], ls[2][0]),
-      'targets either side of the crosshair: two stems and one shared horizontal line')
+at = [hm.View().point((x, 1.5, 250.0)) for x in (-30., 30.)]
+check(in_line() == 2 and arrow() is None and len(ls) == 2 and
+      all(any(has_line(c, g.spot.count_top, ((px + 1) * 960, (1 - py) * 540)) for c in ls)
+          for px, py in at) and all(c.colour == hm.count_rgb(2) + (166,) for c in ls),
+      'one green diagonal to each target, both from the counter, with 35% transparency')
+line_tex = ls[0].textureName
 ENTITIES[behind.id] = behind
 settle()
-check(in_line() == 3 and arrow() is None and lines()[0][0] + lines()[0][2] >= 1920
-      and all('hm_line_2_' in c.textureName for c in g.spot.line_comps if c.visible),
+check(in_line() == 3 and arrow() is None and len(lines()) == 3 and
+      any(has_line(c, g.spot.count_top, (1920., g.spot.count_top[1])) for c in lines())
+      and all(c.colour[:3] == hm.count_rgb(3) and c.textureName == line_tex for c in lines()),
       'a third target behind the camera: red lines including one to the edge')
 del ENTITIES[other.id], ENTITIES[behind.id]
 spotter.matrix.translation = (0.0, 0.0, 250.0)
@@ -262,24 +303,38 @@ settle()
 STATE.cam = look_at((0.0, 6.0, -12.0), (-200.0, 1.5, 22.0))     # the enemy off the screen, right
 frames(10)
 ls = lines()
-tip = g.spot.arrow_tip
-check(arrow() == 'right' and len(ls) == 1 and abs(ls[0][0] - tip[0]) < 2
-      and abs(ls[0][0] + ls[0][2] - 1920) < 4 and abs(ls[0][1] + ls[0][3] / 2.0 - tip[1]) < 2,
-      'the enemy off the screen: a line from the arrow to the edge of the screen (%r)' % (ls,))
+px, py = hm.View().point((0., 1.5, 250.))
+ox, oy = g.spot.count_top
+edge_y = oy + ((1. - py) * 540 - oy) * (1920. - ox) / ((1. + px) * 960 - ox)
+check(arrow() == 'right' and len(ls) == 1 and has_line(ls[0], (ox, oy), (1920., edge_y)),
+      'a target projected beyond the right edge: clip the same diagonal at the screen edge')
 g.apply_settings({'fire_area': 0})
 STATE.cam = look_at((0.0, 6.0, -12.0), (-20.0, 1.5, 22.0))      # on the screen, a little right
 frames(30)
 at = hm.View().point((0.0, 1.5, 250.0))
 ex, ey = (at[0] + 1.0) / 2.0 * 1920, (1.0 - at[1]) / 2.0 * 1080
 ls = lines()
-print('     lines %r, the enemy at %.0f, %.0f' % (ls, ex, ey))
-check(arrow() == 'right' and -1.0 < at[0] < 1.0 and len(ls) == 2, 'on the screen: two lines')
-horiz, vert = ls
-check(abs(horiz[0] + horiz[2] - ex) < 4, 'the line to the side ends under the enemy')
-check(abs(vert[0] + vert[2] / 2.0 - ex) < 2 and abs(vert[1] - min(ey, g.spot.arrow_tip[1])) < 2
-      and abs(vert[3] - abs(g.spot.arrow_tip[1] - ey)) < 3,
-      'and a line from it up to the enemy')
+check(arrow() == 'right' and -1.0 < at[0] < 1.0 and len(ls) == 1 and
+      has_line(ls[0], g.spot.count_top, (ex, ey)), 'the arrow leaves the direct line in place')
 check(g._frame() == 0.0, 'while the lines are on the screen the mod looks every frame')
+game.handleKeyEvent(PANEL_KEY)
+slider = next(a for r, a in g.panel.hits if a[:2] == ('slider', 'fire_line_alpha'))
+look = g.spot.found[spotter.id]
+click(slider, at=0.99)
+check(saved()['fire_line_alpha'] == 0.0 and g.spot.found.get(spotter.id) is look,
+      'setting line transparency keeps the counters and visibility checks intact')
+frames(20)
+check(not lines() and not g.spot.lines_on and in_line() == 1 and arrow() == 'right',
+      'fully transparent lines: keep the counter and turn arrow')
+click(slider, at=0.01)
+frames(20)
+check(lines() == ls and ls[0].colour == hm.count_rgb(1) + (255,) and ls[0].textureName == line_tex,
+      'zero transparency: the same component and texture return fully opaque')
+click(slider, at=0.75)
+frames(20)
+check(saved()['fire_line_alpha'] == 0.25 and ls[0].colour[3] == 64 and g.cfg['alpha'] == 0.5,
+      'slider sets and stores the line opacity independently of the 2D map')
+game.handleKeyEvent(KeyEvent(1))
 g.apply_settings({'fire_area': 1600})
 STATE.cam = look_at((0.0, 6.0, -12.0), (0.0, 1.5, 22.0))
 frames(30)
@@ -394,6 +449,22 @@ check(hm.aims_at((0.0, 2.0, 248.0), (0.0, 0.0, -1.0), (2.5, 1.2, 0.0))
       and not hm.aims_at((0.0, 2.0, 248.0), (0.0, 0.0, -1.0), (8.0, 1.2, 0.0))
       and not hm.aims_at((0.0, 2.0, 248.0), (0.0, 0.0, 1.0), (0.0, 1.2, 0.0)),
       'aims_at: a line past the vehicle within 3 m, not 8 m, not away from it')
+
+
+def reject_mapping(c, uv):
+    raise TypeError('no UV mapping in this GUI')
+
+
+previous_lines = list(g.spot.line_comps)
+GuiSimple.mapping = property(None, reject_mapping)
+try:
+    g.apply_settings({'fire_line_alpha': 0.5})
+    frames(25)
+finally:
+    del GuiSimple.mapping
+check(previous_lines and not any(c in ROOTS for c in previous_lines) and g.spot.line_failed
+      and not g.spot.lines_on and not g.errors and in_line() == 1 and g.spot.compass_comp.visible,
+      'unsupported line mapping disables only the lines and leaves the other widgets running')
 del ENTITIES[spotter.id]
 frames(10)
 check(g.spot.compass_comp.visible and g.spot.placed[6] == (),

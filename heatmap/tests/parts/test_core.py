@@ -99,6 +99,8 @@ def sorted_spiral(gw, gh):
 
 
 sizes = [(1, 1), (1, 7), (9, 1), (2, 2), (5, 4), (8, 3), (37, 20), (64, 48), (101, 47)]
+sizes += [(1, 768), (1024, 1), (3, 92), (93, 2)]
+sizes += [(w, h) for w in xrange(1, 16) for h in xrange(1, 16)]
 check(all(list(hm._spiral_order(w, h)) == sorted_spiral(w, h) for w, h in sizes),
       'the cells come in the same order as sorted, on grids of every shape')
 t0 = time.clock()
@@ -131,6 +133,17 @@ t_png = time.clock() - t0
 check(png_out[0][:8] == b'\x89PNG\r\n\x1a\n' and png_pixels(png_out[0]) == png_pixels(out[0]),
       'maps_dds false: the same picture as a PNG')
 print('     encoding 1024x768: DDS %.1f ms, PNG %.1f ms' % (t_dds * 1e3, t_png * 1e3))
+# Odd dimensions, a short final slice and a unique RGBA value for every code.
+palette256 = [bytes(bytearray((i, i ^ 36, 255 - i, i ^ 170))) for i in xrange(256)]
+for ext in ('.dds', '.png'):
+    hm.MAP_EXT[0] = ext
+    for w, h in ((1, 1), (17, 15), (33, 16), (19, 35)):
+        cells = bytearray((i * 47) % 256 for i in xrange(w * h))
+        encoded = []
+        steps = len(list(hm.map_steps(cells, w, h, palette256, encoded)))
+        check(steps == (h + hm.PNG_ROWS - 1) // hm.PNG_ROWS and
+              encoded[0] == hm.map_from_codes(cells, w, h, palette256),
+              'block palette matches reference bytes for %dx%d %s' % (w, h, ext))
 save_png(os.path.join(CACHE, g.files[-1]), 'ap.png')
 save_png(os.path.join(CACHE, g.files[0]), 'ap_fast.png')
 game_codes = codes

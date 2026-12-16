@@ -108,7 +108,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.25.0'
+__version__ = '1.27.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -130,8 +130,7 @@ DEFAULTS = {
     'updates_per_sec': None,  # fast passes per second while something moves
     'hold': 1.0,              # seconds the map stays after the crosshair left the target
     'alpha': 0.5,             # 2D maps only, including the automatic fallback
-    'render_mode': '2d',      # primary map: 2d / auto (2d behind obstacles) / 3d
-    'projection_boost': 0.20,  # independent screen tint over 3D, 0: decals only
+    'render_mode': '2d',      # 2d / auto (3D + local 2D patches) / 3d
     'auto_label': True,        # show the renderer of the published primary map
     'margin': 0.10,           # yellow band: the armor is within this share of the penetration
     'show_allies': False,
@@ -166,6 +165,7 @@ DEFAULTS = {
                               # whose gun points at you now (the top: where the camera looks)
     'fire_count': True,       # over it (or its place): how many enemies your gun has a clear
                               # line to, green for 1-2, red for 3 and more
+    'fire_line_alpha': 0.65,  # opacity of the lines only; 0 keeps the count and arrow
     'fire_area': 1600,        # pixels (on a screen 1080 lines high) across the crosshair: with
                               # none of those enemies there, an arrow beside the count shows the
                               # side to turn to for the nearest of them
@@ -195,7 +195,7 @@ GRID_ASPECT = 0.75            # grid_h over grid_w
 OLD_QUALITY = {'low': 15, 'medium': 30, 'high': 50, 'ultra': 60, 'max': 75}
 # settings of earlier versions that are gone
 GONE_KEYS = ('smooth', 'refresh_period', 'balance', 'resolution', 'speed', 'spot_light',
-             'native', 'dds_maps')  # dds_maps: on by default in 1.15-1.17, now maps_dds, off
+             'native', 'dds_maps', 'projection_boost')  # dds_maps: on by default in 1.15-1.17, now maps_dds, off
 TUNING_KEYS = ('grid_w', 'grid_h', 'min_cell_px', 'slice_ms', 'updates_per_sec')
 # (lowest, highest) a setting may be, whatever the file says
 TUNING_LIMITS = ((4, 512), (4, 512), (1.0, 64.0), (0.05, 50.0), (1.0, 30.0))
@@ -262,6 +262,10 @@ GRAD_COUNT = 32           # gradient steps: 16 = nearly PEN, 47 = nearly NO_PEN
 COVER_GAP = 0.3           # meters before the armor the cover ray stops: tracks stand on the ground
 SCENE_FLAGS = 128         # the static scene as shells and the aim meet it (AimingSystems)
 COLOR_KEYS = (None, 'pen', 'marginal', 'no_pen', 'ricochet', 'no_damage')
+# The scene lights decals, unlike a GUI bitmap. Lift the darker channels
+# of the stock colours and keep a distinct pink for ricochets.
+DECAL_COLORS = {'pen': '#62FF78', 'marginal': '#FFFF68', 'no_pen': '#FF5846',
+                'ricochet': '#FF55AC', 'no_damage': '#BEBEBE'}
 
 # Trace past the selected point to include the rest of the vehicle. Only a
 # first hit at that point can be used to colour it as reachable from the gun.
@@ -281,16 +285,23 @@ def _spiral_order(gw, gh):
     for r in xrange(max(ci, gw - 1 - ci, cj, gh - 1 - cj) + 1):
         i0, i1 = max(0, ci - r), min(gw - 1, ci + r)
         left, right = ci - r >= 0, r > 0 and ci + r <= gw - 1
-        for j in xrange(max(0, cj - r), min(gh - 1, cj + r) + 1):
-            row = j * gw
-            if j == cj - r or j == cj + r:
-                for i in xrange(i0, i1 + 1):
-                    yield row + i
-            else:
+        # Walk just the ring edges that intersect the grid. In a thin strip
+        # most rings have no vertical edges left inside the picture.
+        y0, y1 = cj - r, cj + r
+        if y0 >= 0:
+            row = y0 * gw
+            for idx in xrange(row + i0, row + i1 + 1):
+                yield idx
+        if left or right:
+            for row in xrange(max(0, y0 + 1) * gw, min(gh, y1) * gw, gw):
                 if left:
-                    yield row + ci - r
+                    yield row + i0
                 if right:
-                    yield row + ci + r
+                    yield row + i1
+        if r and y1 < gh:
+            row = y1 * gw
+            for idx in xrange(row + i0, row + i1 + 1):
+                yield idx
 
 
 # the port of the game's shell rules, used when its own functions cannot be called:
@@ -355,6 +366,17 @@ def _res_mods_dir(root):
     return None
 
 
+def opacity(cfg, key):
+    """Read an opacity from the hand-editable file, including malformed JSON values."""
+    try:
+        value = float(cfg[key])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return DEFAULTS[key]
+    if math.isnan(value) or math.isinf(value):
+        return DEFAULTS[key]
+    return max(0.0, min(1.0, value))
+
+
 def _load_config(root):
     cfg = dict(DEFAULTS)
     cfg['colors'] = dict(DEFAULTS['colors'])
@@ -398,18 +420,20 @@ def _load_config(root):
                     except (TypeError, ValueError):
                         pass
             for key in GONE_KEYS:
-                user.pop(key, None)
+                if key in user:
+                    del user[key]
+                    rewrite = True
             # an old string quality that slipped through
             if not isinstance(user.get('quality'), (int, float)):
                 user.pop('quality', None)
             colors = user.pop('colors', None)
-            # 1.24 stored a 65% screen layer over the scene by default.
-            if 'auto_label' not in user and user.get('projection_boost') == 0.65:
-                del user['projection_boost']
-                rewrite = True
             cfg.update(user)
             if cfg['render_mode'] not in ('2d', 'auto', '3d'):
                 cfg['render_mode'] = DEFAULTS['render_mode']
+                rewrite = True
+            line_alpha = opacity(cfg, 'fire_line_alpha')
+            if cfg['fire_line_alpha'] != line_alpha:
+                cfg['fire_line_alpha'] = line_alpha
                 rewrite = True
             if isinstance(colors, dict):
                 cfg['colors'].update(colors)
@@ -578,23 +602,30 @@ def map_rgba(w, h, rows):
 
 
 def map_steps(codes, gw, gh, palette, out):
-    """map_from_codes in steps of PNG_ROWS rows, a yield after each, the picture appended to out
-    at the end: a big map (1024x768 takes some 25 ms as a PNG) is encoded over several frames."""
-    pick = palette.__getitem__
-    if MAP_EXT[0] == '.dds':
-        parts = []
-        for j0 in xrange(0, gh, PNG_ROWS):
-            parts.append(b''.join(map(pick, codes[j0 * gw:min(gh, j0 + PNG_ROWS) * gw])))
-            yield
-        out.append(dds_rgba(gw, gh, b''.join(parts)))
-        return
-    z = zlib.compressobj(1)
+    """Encode a bytearray in blocks of PNG_ROWS. Translate each channel in bulk
+    with a 256-byte lookup table, without calling Python for every pixel."""
+    packed = b''.join(palette)
+    channels = [packed[i::4] for i in xrange(4)]
+    dds = MAP_EXT[0] == '.dds'
+    if not dds:
+        z = zlib.compressobj(1)
+    stride = gw * 4
     parts = []
     for j0 in xrange(0, gh, PNG_ROWS):
-        raw = b''.join([b'\x00' + b''.join(map(pick, codes[j * gw:(j + 1) * gw]))
-                        for j in xrange(j0, min(gh, j0 + PNG_ROWS))])
-        parts.append(z.compress(raw))
+        block = codes[j0 * gw:(j0 + PNG_ROWS) * gw]
+        rgba = bytearray(len(block) * 4)
+        for i in xrange(4):
+            rgba[i::4] = block.translate(channels[i])
+        if dds:
+            parts.append(bytes(rgba))
+        else:
+            raw = bytes(rgba)
+            parts.append(z.compress(b''.join([b'\x00' + raw[k:k + stride]
+                                              for k in xrange(0, len(raw), stride)])))
         yield
+    if dds:
+        out.append(dds_rgba(gw, gh, b''.join(parts)))
+        return
     parts.append(z.flush())
 
     def chunk(tag, body):
@@ -998,6 +1029,24 @@ class View(object):
         ux, uy, uz = self.up
         return ((vx * rx + vy * ry + vz * rz) / depth / self.tan_x,
                 (vx * ux + vy * uy + vz * uz) / depth / self.tan_y)
+
+
+def _ray_axes(view, grid):
+    """Split the unnormalised camera ray into one term per column and row.
+    Keep the order of the floating-point operations used by all three grids."""
+    gw, gh, left, top, cw, ch = grid
+    rx, ry, rz = view.right
+    ux, uy, uz = view.up
+    fx, fy, fz = view.fwd
+    tan_x, tan_y = view.tan_x, view.tan_y
+    cols, rows = [], []
+    for i in xrange(gw):
+        nx = (left + (i + 0.5) * cw) * tan_x
+        cols.append((nx, rx * nx, ry * nx, rz * nx))
+    for j in xrange(gh):
+        ny = (top - (j + 0.5) * ch) * tan_y
+        rows.append((ny, fx + ux * ny, fy + uy * ny, fz + uz * ny))
+    return cols, rows
 
 
 def _box_corners(matrix, lo, hi, out):
@@ -1618,21 +1667,17 @@ LEGEND = (('pen', u'пробитие'), ('marginal', u'на грани'), ('no_p
 # what "defaults" in the panel puts back
 PANEL_DEFAULTS = ('enabled', 'quality', 'render_mode') + TUNING_KEYS + ('alpha', 'hide_covered',
                   'best_point', 'show_allies', 'show_all_visible', 'xray', 'threat_marks',
-                  'clip_marks', 'aim_compass', 'fire_count', 'own_front')
+                  'clip_marks', 'aim_compass', 'fire_count', 'fire_line_alpha', 'own_front')
 TRANSPARENCY_STEP = 5     # percent
 
 
-def transparency(cfg):
-    """The panel's number for cfg['alpha'] (the opacity, 0..1): percent of see-through."""
-    try:
-        alpha = max(0.0, min(1.0, float(cfg['alpha'])))
-    except (TypeError, ValueError):
-        alpha = DEFAULTS['alpha']
-    return int(round((1.0 - alpha) * 100.0))
+def transparency(cfg, key='alpha'):
+    """The panel's number for an opacity (0..1): percent of see-through."""
+    return int(round((1.0 - opacity(cfg, key)) * 100.0))
 
 
 def alpha_of(percent):
-    """cfg['alpha'] for a transparency in percent, snapped to the panel's step."""
+    """Opacity for a transparency in percent, snapped to the panel's step."""
     step = TRANSPARENCY_STEP
     percent = min(max(int(round(percent / float(step))) * step, 0), 100)
     return round(1.0 - percent / 100.0, 2)
@@ -1738,13 +1783,13 @@ def render_panel(cfg, res, font, measured=None):
     measured: {'fast': (grid w, h, passes a second), 'fine': (grid w, h, seconds it took)} of
     the last passes of this battle, as far as there were any.
 
-    Actions: ('toggle', key), ('step', percent) of transparency, ('slider', key, x0, x1) with
-    the track's ends, for 'alpha' and 'quality', ('cycle_xray',), ('reset',), ('close',).
+    Actions: ('toggle', key), ('step', key, percent) of transparency, ('slider', key, x0, x1)
+    with the track's ends, ('cycle_xray',), ('reset',), ('close',).
     """
     W, PAD, ROW = PANEL_W, P_PAD, P_ROW
     th = font.height if font is not None else 14
     width = font.width if font is not None else (lambda text: 0)
-    h = P_HEADER + 8 + ROW * 15 + P_HINT_ROW + P_FOOTER
+    h = P_HEADER + 8 + ROW * 16 + P_HINT_ROW + P_FOOTER
     c = Canvas(W, h, P_BG)
     hits = []
 
@@ -1768,6 +1813,21 @@ def render_panel(cfg, res, font, measured=None):
         c.box((knob - 4, y + 5, knob + 4, y + ROW - 5), P_TEXT + (255,), P_EDGE)
         hits.append(((track[0] - 5, y, track[2] + 5, y + ROW), ('slider', key, track[0], track[2])))
 
+    def transparency_row(y, key, label):
+        percent = transparency(cfg, key)
+        c.text(font, PAD, mid(y, y + ROW), label, P_TEXT)
+        value = u'%d%%' % percent
+        c.text(font, W - PAD - width(value), mid(y, y + ROW), value, P_VALUE)
+        plus = (W - PAD - 46 - 24, y + 3, W - PAD - 46, y + ROW - 3)
+        track = (plus[0] - 6 - 180, y + 11, plus[0] - 6, y + ROW - 11)
+        minus = (track[0] - 6 - 24, y + 3, track[0] - 6, y + ROW - 3)
+        for r, kind, delta in ((minus, '-', -TRANSPARENCY_STEP), (plus, '+', TRANSPARENCY_STEP)):
+            c.box(r, P_BUTTON, P_EDGE)
+            c.sign(r, kind, P_TEXT)
+            hits.append((r, ('step', key, delta)))
+        slider(y, key, track, percent / 100.0)
+        return percent
+
     c.rect(0, 0, W, P_HEADER, P_HEADER_BG)
     c.text(font, PAD, mid(0, P_HEADER), u'Тепловая карта пробития', P_TEXT)
     close = (W - 34, 6, W - 8, P_HEADER - 6)
@@ -1779,7 +1839,7 @@ def render_panel(cfg, res, font, measured=None):
     toggle(y, 'enabled', u'Тепловая карта включена')
     y += ROW
 
-    c.text(font, PAD, mid(y, y + ROW), u'Карта основной цели', P_TEXT)
+    c.text(font, PAD, mid(y, y + ROW), u'Режим отрисовки', P_TEXT)
     for i, (mode, label) in enumerate(RENDER_MODES):
         x = W - PAD - 196 + i * 67
         r = (x, y + 3, x + 62, y + ROW - 3)
@@ -1812,19 +1872,7 @@ def render_panel(cfg, res, font, measured=None):
     c.text(font, PAD, y + 2, hint, P_HINT)
     y += P_HINT_ROW
 
-    # transparency: [-] track [+] value; the track is clicked or dragged
-    percent = transparency(cfg)
-    c.text(font, PAD, mid(y, y + ROW), u'Прозрачность 2D', P_TEXT)
-    value = u'%d%%' % percent
-    c.text(font, W - PAD - width(value), mid(y, y + ROW), value, P_VALUE)
-    plus = (W - PAD - 46 - 24, y + 3, W - PAD - 46, y + ROW - 3)
-    track = (plus[0] - 6 - 180, y + 11, plus[0] - 6, y + ROW - 11)
-    minus = (track[0] - 6 - 24, y + 3, track[0] - 6, y + ROW - 3)
-    for r, kind, delta in ((minus, '-', -TRANSPARENCY_STEP), (plus, '+', TRANSPARENCY_STEP)):
-        c.box(r, P_BUTTON, P_EDGE)
-        c.sign(r, kind, P_TEXT)
-        hits.append((r, ('step', delta)))
-    slider(y, 'alpha', track, percent / 100.0)
+    percent = transparency_row(y, 'alpha', u'Прозрачность 2D')
     y += ROW
 
     # the colors as they come out with this transparency, over light and dark ground
@@ -1866,6 +1914,8 @@ def render_panel(cfg, res, font, measured=None):
     toggle(y, 'aim_compass', u'Компас: кто в меня целится')
     y += ROW
     toggle(y, 'fire_count', u'Счётчик врагов на линии огня')
+    y += ROW
+    transparency_row(y, 'fire_line_alpha', u'Прозрачность линий')
     y += ROW
     toggle(y, 'own_front', u'В отсчёте: карта пробития своего танка')
     y += ROW
@@ -2089,7 +2139,8 @@ class Panel(object):
         if kind == 'toggle':
             changes = {action[1]: not cfg[action[1]]}
         elif kind == 'step':
-            changes = {'alpha': alpha_of(transparency(cfg) + action[1])}
+            key = action[1]
+            changes = {key: alpha_of(transparency(cfg, key) + action[2])}
         elif kind == 'slider':
             self.slider = action[1:]
             changes = self._slider_changes(x)
@@ -2114,8 +2165,8 @@ class Panel(object):
         """The settings for the knob of the dragged slider at x across the panel."""
         key, x0, x1 = self.slider
         percent = (x - x0) * 100.0 / (x1 - x0)
-        if key == 'alpha':
-            return {'alpha': alpha_of(percent)}
+        if key in ('alpha', 'fire_line_alpha'):
+            return {key: alpha_of(percent)}
         if key == 'quality':
             q = int(round(percent / 100.0 * 9.0 + 1.0))
             q = min(max(q, 1), 10)
@@ -2170,6 +2221,7 @@ class SecondaryOverlay(object):
 
     def __init__(self, owner):
         self.owner = owner
+        self.projector = owner.projector.secondary() if owner.projector is not None else None
         self.comp = None
         self.pic = None           # (entity_id, (left, top, w, h) clip, box)
         self.pic_sig = None
@@ -2210,14 +2262,15 @@ class SecondaryOverlay(object):
             self.pic = None
             self._hide()
             return
-        if png is not None:
-            self.pic_sig = (gw, gh, bytes(codes))
         self.pic = (target.id, rect, box)
         self._place(self.cur_box or box)
 
     def _place(self, box):
         c = self.comp
         if c is None or self.pic is None:
+            return
+        if self.pic_sig is None:
+            c.visible = False
             return
         _, (left, top, w, h), then = self.pic
         tw, th = then[2] - then[0], then[3] - then[1]
@@ -2231,11 +2284,14 @@ class SecondaryOverlay(object):
         c.width, c.height = w * kx * 0.5 * sw, h * ky * 0.5 * sh
         c.visible = True
 
-    def _hide(self):
+    def _hide(self, keep_decals=False):
+        if not keep_decals and self.projector is not None and self.projector.layers:
+            self.projector.clear()
         if self.comp is not None:
             self.comp.visible = False
 
     def destroy(self):
+        self._hide()
         owner = self.owner
         if self.comp is not None:
             try:
@@ -2296,6 +2352,8 @@ class SecondaryOverlay(object):
 
         grid_w = max(4, int(owner.res[1] * SECONDARY_SCALE))
         grid_h = max(4, int(owner.res[2] * SECONDARY_SCALE))
+        if self.projector is not None:
+            grid_w, grid_h = min(64, grid_w), min(48, grid_h)
         min_cell = owner.res[3]
         finest = max(min_cell, w_px / grid_w, h_px / grid_h)
         cell = finest
@@ -2324,10 +2382,7 @@ class SecondaryOverlay(object):
         gw, gh, left, top, cw, ch = grid
         t0, t1 = span
         cx, cy, cz = view.pos
-        rx, ry, rz = view.right
-        ux, uy, uz = view.up
-        fx, fy, fz = view.fwd
-        tan_x, tan_y = view.tan_x, view.tan_y
+        ray_cols, ray_rows = _ray_axes(view, grid)
         shot_origin = Math.Vector3(*gun)
         margin = max(0.0, float(owner.cfg['margin'])) * 100.0
         lo, hi = 100.0 - margin, 100.0 + margin
@@ -2336,12 +2391,15 @@ class SecondaryOverlay(object):
         if he_result is not None:
             min_pp, max_pp = _CrosshairShotResults._computePiercingPowerRandomization(shell)
         collide = target.appearance.collisions.collideAllWorld
-        cover = bool(owner.cfg['hide_covered']) and not owner.cover_failed
+        p = self.projector
+        auto = p is not None and p.auto
+        surface = p.begin(target, view, cw * view.tan_x) if p is not None else None
+        cover = owner._check_cover()
         trace, space = owner.scene_cover.trace, BigWorld.player().spaceID
         kinetic = shell.kind in KINETIC_KINDS
         loss = owner.scene_cover.loss
         occluders = _occluders(target.id, view.pos, foot.center, foot.radius) if cover else []
-        covered_code = COVERED if owner.palette[COVERED + PEN][3:] != b'\x00' else None
+        covered_code = COVERED if p is None and owner.palette[COVERED + PEN][3:] != b'\x00' else None
         overlap = VehicleOverlap(done[0][6], view, grid) if done[0][6] else None
         batch_mask = 3 if overlap else 7
         get_mat = target.getMatinfo
@@ -2356,15 +2414,14 @@ class SecondaryOverlay(object):
 
         rays = 0
         for j in xrange(gh):
-            ny = (top - (j + 0.5) * ch) * tan_y
-            ax, ay, az = fx + ux * ny, fy + uy * ny, fz + uz * ny
+            ny, ax, ay, az = ray_rows[j]
             row = j * gw
             inside = foot.row(j)
             for i in xrange(gw):
                 if not inside[i]:
                     continue    # no part of the target there: the ray would miss
-                nx = (left + (i + 0.5) * cw) * tan_x
-                dx, dy, dz = ax + rx * nx, ay + ry * nx, az + rz * nx
+                nx, bx, by, bz = ray_cols[i]
+                dx, dy, dz = ax + bx, ay + by, az + bz
                 k = 1.0 / sqrt(dx * dx + dy * dy + dz * dz)
                 dx *= k
                 dy *= k
@@ -2378,14 +2435,17 @@ class SecondaryOverlay(object):
                 if hits:
                     d0 = hits[0][0]
                     clipped = overlap and overlap.blocked(i, j, dx, dy, dz, t0 + d0)
-                    hidden, crossed = False, 0
+                    hidden, crossed, patch = False, 0, False
                     if cover and not clipped:
                         seen = t0 + d0 - COVER_GAP
                         if seen > 1.0:
                             cam_a = V3(cx + dx, cy + dy, cz + dz)
                             cam_b = V3(cx + dx * seen, cy + dy * seen, cz + dz * seen)
                             try:
-                                crossed = trace(space, cam_a, cam_b, kinetic)
+                                if auto:
+                                    crossed, patch = p.cell(owner.scene_cover, cam_a, cam_b, kinetic)
+                                else:
+                                    crossed = trace(space, cam_a, cam_b, kinetic)
                                 hidden = crossed < 0
                             except Exception:
                                 cover = hidden = False
@@ -2398,6 +2458,8 @@ class SecondaryOverlay(object):
                                             break
                                     except Exception:
                                         pass
+                    if surface is not None and not patch and hits[0][3] not in surface.samples:
+                        clipped = True
                     if clipped or (hidden and covered_code is None):
                         code = MISS
                     else:
@@ -2409,6 +2471,8 @@ class SecondaryOverlay(object):
                         if hidden:
                             code |= covered_code
                     codes[row + i] = code
+                    if surface is not None and MISS < code < COVERED:
+                        surface.hit(hits[0][3], row + i, nx, ny, (t0 + d0) * k, patch)
                 # Count actual rays: the footprint can skip every eighth grid index.
                 rays += 1
                 if not rays & batch_mask and clock() >= self.deadline:
@@ -2436,16 +2500,12 @@ class SecondaryOverlay(object):
             for _ in overlap.separate(codes):
                 if clock() >= self.deadline:
                     yield
-        png = None
-        if any(codes) and ((gw, gh, bytes(codes)) != self.pic_sig or self.comp is None):
-            out = []
-            for _ in map_steps(codes, gw, gh, owner.palette, out):
-                if time.clock() > self.deadline:
-                    yield
-            png = out[0]
-            for _ in owner._display_map(self, 's', png, 3):
-                yield
-        self._publish(target, codes, gw, gh, (left, top, gw * cw, gh * ch), box, png)
+        rendered = []
+        for _ in owner._render_cells(self, target, surface, codes, gw, gh, rendered):
+            yield
+        if not rendered:
+            return
+        self._publish(target, codes, gw, gh, (left, top, gw * cw, gh * ch), box, rendered[0])
         self.last_key = done
 
 
@@ -2537,10 +2597,7 @@ class XrayOverlay(object):
                              + (center_z - cz) ** 2)
         t0 = max(view.near, cam_dist - radius - 0.5)
         t1 = cam_dist + radius + 0.5
-        rx, ry, rz = view.right
-        ux, uy, uz = view.up
-        fx, fy, fz = view.fwd
-        tan_x, tan_y = view.tan_x, view.tan_y
+        ray_cols, ray_rows = _ray_axes(view, grid)
         V3, sqrt, clock = Math.Vector3, math.sqrt, time.clock
         # the rays move with the target if it drives on during the cast
         base = Math.Matrix(target.matrix)
@@ -2560,16 +2617,15 @@ class XrayOverlay(object):
         rows = []
         n = 0
         for j in xrange(gh):
-            ny = (top - (j + 0.5) * ch) * tan_y
-            ax, ay, az = fx + ux * ny, fy + uy * ny, fz + uz * ny
+            _, ax, ay, az = ray_rows[j]
             row = []
             inside = foot.row(j)
             for i in xrange(gw):
                 if not inside[i]:
                     row.append(empty)
                     continue
-                nx = (left + (i + 0.5) * cw) * tan_x
-                dx, dy, dz = ax + rx * nx, ay + ry * nx, az + rz * nx
+                _, bx, by, bz = ray_cols[i]
+                dx, dy, dz = ax + bx, ay + by, az + bz
                 k = 1.0 / sqrt(dx * dx + dy * dy + dz * dz)
                 dx *= k; dy *= k; dz *= k
                 a = V3(cx + dx * t0, cy + dy * t0, cz + dz * t0)
@@ -3734,8 +3790,42 @@ def count_rgb(count):
 
 ARROW_GAP = 16            # pixels between the count and the arrow beside it
 LINE_WIDTH = 3            # pixels: lines from the counter to enemies in the line of fire
+LINE_TEX_WIDTH = 2048     # enough clear space on each side for a screen-height diagonal
 COUNT_TICK = 0.05         # seconds between looks at most while the count is on: its arrow
                           # follows the camera
+
+
+def line_png():
+    """One white stripe, two texels wide. GUI.Simple tints it and maps it onto each line."""
+    blank = b'\xff\xff\xff\x00' * (LINE_TEX_WIDTH // 2 - 1)
+    row = blank + b'\xff' * 8 + blank
+    return png_rgba(LINE_TEX_WIDTH, 4, [row] * 4), LINE_TEX_WIDTH, 4
+
+
+def line_layout(origin, x, y, sw, sh, width):
+    """A screen rectangle and UVs for a straight segment, clipped at the screen edge."""
+    ox, oy = origin
+    dx, dy = x - ox, y - oy
+    # A target just in front of the camera may project thousands of screens away.
+    t = 1.0
+    if (x < 0 and dx < 0) or (x > sw and dx > 0):
+        t = ((0.0 if dx < 0 else sw) - ox) / float(dx)
+    if (y < 0 and dy < 0) or (y > sh and dy > 0):
+        t = min(t, ((0.0 if dy < 0 else sh) - oy) / float(dy))
+    dx, dy = dx * t, dy * t
+    length = math.hypot(dx, dy)
+    if t <= 0.0 or length < 1.0:
+        return None
+    w, h = abs(dx) + width, abs(dy) + width
+    left, top = ox + (dx - w) * 0.5, oy + (dy - h) * 0.5
+    # U = 0.5 + signed perpendicular distance in texture units. Interpolating it
+    # over the quad keeps a constant stroke width, even on near-vertical lines.
+    scale = 2.0 / (length * width * LINE_TEX_WIDTH)
+    du, dv = -dy * w * scale, dx * h * scale
+    u = 0.5 - (du + dv) * 0.5
+    # BigWorld mapping order: top left, bottom left, bottom right, top right.
+    uv = ((u, 0.5), (u + dv, 0.5), (1.0 - u, 0.5), (u + du, 0.5))
+    return left, top, w, h, uv
 
 
 def arrow_png(h, rgb, side):
@@ -4081,6 +4171,8 @@ class SpotLight(object):
         self.compass_comp = None  # under it: who aims at the player
         self.compass_files = []   # its pictures written, the newest last
         self.line_comps = []      # lines to the enemies, kept for reuse
+        self.line_state = None    # avoid touching the GUI for unmoved lines
+        self.line_failed = False  # unsupported GUI: skip the lines until next battle
         self.count_top = None     # (x, y) above the digits, even when the arrow is hidden
         self.arrow_tip = None     # (x, y) in pixels of the arrow's point while it is shown
         self.lines_on = False     # lines on the screen now: they are moved every frame
@@ -4124,6 +4216,7 @@ class SpotLight(object):
             if c is not None:
                 c.visible = False
         self.lines_on = False
+        self.line_state = None
         self.lit = _MISSING
         self.placed = None
         self.mode = None
@@ -4139,6 +4232,8 @@ class SpotLight(object):
         self.comp = self.count_comp = self.arrow_comp = self.compass_comp = None
         self.line_comps = []
         self.lines_on = False
+        self.line_state = None
+        self.line_failed = False
         self.compass_files = []
         self.arrow_tex.clear()
         self.found.clear()
@@ -4210,7 +4305,7 @@ class SpotLight(object):
             self._work(player, me, enemies, now, budget, light, count)
         levels = [f[0] for f in self.found.values()]
         hits = [eid for eid, f in self.found.items() if f[4]]
-        side, targets = None, []
+        side, targets, alpha = None, [], 0
         if count and hits:
             # fire_area controls the turn arrow only. Lines also follow nearby targets.
             sw, sh = GUI.screenResolution()[:2]
@@ -4225,55 +4320,72 @@ class SpotLight(object):
             if points:
                 view = View()
                 side = turn_side(view, points, half)
-                for point in points:
-                    at = view.point(point)
-                    if at is None or not (-1.0 <= at[0] <= 1.0 and -1.0 <= at[1] <= 1.0):
-                        # Off screen: extend to the corresponding edge, no vertical stem.
-                        at = (1.0 if bearing(view, point) >= 0.0 else -1.0, None)
-                    targets.append(at)
+                alpha = int(round(255 * opacity(self.owner.cfg, 'fire_line_alpha')))
+                if alpha and not self.line_failed:
+                    for point in points:
+                        at = view.point(point)
+                        if at is None:
+                            # Behind the camera: one horizontal line per side.
+                            at = (1.0 if bearing(view, point) >= 0.0 else -1.0, None)
+                            if at in targets:
+                                continue
+                        targets.append(at)
         aims = self._aims(me, enemies) if compass and me is not None else ()
         self._show(max(levels) if levels else None, len(hits), light, count, side, compass, aims)
-        self._show_lines(side, targets, len(hits))
+        if targets or self.line_state is not None:
+            try:
+                self._show_lines(side, targets, len(hits), alpha)
+            except Exception:
+                # Unsupported texture mapping must not stop the counter or the frame loop.
+                log('counter lines off for this battle', traceback.format_exc())
+                self.line_failed = True
+                self.lines_on = False
+                self.line_state = None
+                for c in self.line_comps:
+                    try:
+                        GUI.delRoot(c)
+                    except Exception:
+                        pass
+                self.line_comps = []
 
-    def _show_lines(self, side, targets, count):
-        """Join targets to the arrow on its side, otherwise just above the counter.
-        A single horizontal segment per group keeps the number legible."""
-        segments = []
+    def _show_lines(self, side, targets, count, alpha):
+        """One straight 2D line per projected target. Only rear bearings use the arrow."""
+        state = None
+        used = 0
         if targets:
             sw, sh = GUI.screenResolution()[:2]
+            colour = count_rgb(count) + (alpha,)
+            state = (targets, colour, side, self.count_top, self.arrow_tip, sw, sh)
+            if self.line_state == state:
+                return
             lw = max(2.0, round(LINE_WIDTH * sh / 1080.0))
-            direct, arrow = [], []
+            tex = self._line_texture()
             for px, py in targets:
                 x = (px + 1.0) * 0.5 * sw
-                ty = None if py is None else (1.0 - py) * 0.5 * sh
-                use_arrow = (side == 'right' and x >= self.arrow_tip[0] or
-                             side == 'left' and x <= self.arrow_tip[0])
-                (arrow if use_arrow else direct).append((x, ty))
-            for origin, group in ((self.count_top, direct), (self.arrow_tip, arrow)):
-                if not group:
+                origin = self.count_top
+                if py is None and side == ('right' if px > 0 else 'left'):
+                    origin = self.arrow_tip
+                y = origin[1] if py is None else (1.0 - py) * 0.5 * sh
+                layout = line_layout(origin, x, y, sw, sh, lw)
+                if layout is None:
                     continue
-                ox, y = origin
-                xs = [ox] + [x for x, _ in group]
-                x0, x1 = min(xs), max(xs)
-                if x1 > x0:
-                    segments.append((x0, y - lw * 0.5, x1 - x0 + lw * 0.5, lw))
-                for x, ty in group:
-                    if ty is not None:
-                        segments.append((x - lw * 0.5, min(y, ty), lw, abs(y - ty) + lw * 0.5))
-        if segments:
-            rgb = count_rgb(count)
-            tex = self._line_texture(rgb)
-            while len(self.line_comps) < len(segments):
-                self.line_comps.append(ThreatMarks._new_comp(tex))
-            for c, (x, top, w, h) in zip(self.line_comps, segments):
-                if c.textureName != tex:
-                    c.textureName = tex
-                c.width, c.height = max(1.0, w), max(1.0, h)
-                c.position = (x / sw * 2.0 - 1.0, 1.0 - top / sh * 2.0, LIGHT_Z)
+                if used == len(self.line_comps):
+                    c = ThreatMarks._new_comp(tex)
+                    self.line_comps.append(c)
+                    try:
+                        c.filterType = GUI.Simple.eFilterType.LINEAR
+                    except (AttributeError, TypeError, ValueError):
+                        pass  # keep the client's default filtering
+                c = self.line_comps[used]
+                used += 1
+                left, top, c.width, c.height, c.mapping = layout
+                c.colour = colour
+                c.position = (left / sw * 2.0 - 1.0, 1.0 - top / sh * 2.0, LIGHT_Z + 0.001)
                 c.visible = True
-        for c in self.line_comps[len(segments):]:
+        for c in self.line_comps[used:]:
             c.visible = False
-        self.lines_on = bool(segments)
+        self.line_state = state
+        self.lines_on = bool(used)
 
     @staticmethod
     def _aims(me, enemies):
@@ -4502,10 +4614,8 @@ class SpotLight(object):
         c.position = (x / sw * 2.0 - 1.0, 1.0 - (bottom - h) / sh * 2.0, LIGHT_Z)
         c.visible = True
 
-    def _line_texture(self, rgb):
-        return self._picture(
-            self.count_tex, ('line', rgb), 'hm_line_%d_%d.png' % (COUNT_RGB.index(rgb), os.getpid()),
-            lambda: (png_rgba(4, 4, [struct.pack('4B', *(rgb + (230,))) * 4] * 4), 4, 4))[0]
+    def _line_texture(self):
+        return self._picture(self.count_tex, 'line', 'hm_line_%d.png' % os.getpid(), line_png)[0]
 
     def _number_texture(self, count, k):
         return self._picture(
@@ -4703,18 +4813,19 @@ class Heatmap(object):
         """Only the fixed, frequently reused icons. Unattached components keep engine
         textures resident across counter changes and repeated sightings until battle end."""
         if self.cfg['auto_label'] and self.cfg['render_mode'] == 'auto':
-            for mode in ('2D', '3D'):
+            for mode in ('2D', '3D', '3D+'):
                 tex = self._mode_texture(mode)
                 if tex:
                     yield tex
         if self.cfg['fire_count']:
             k = GUI.screenResolution()[1] / 1080.0
+            if self.cfg['fire_line_alpha']:
+                yield self.spot._line_texture()
             for count in (1, 2, 3, 4, 5):
                 tex, _, h = self.spot._number_texture(count, k)
                 yield tex
                 if count in (1, COUNT_MANY):
                     rgb = count_rgb(count)
-                    yield self.spot._line_texture(rgb)
                     for side in ('left', 'right'):
                         yield self.spot._arrow_texture(side, rgb, h)[0]
         if self.cfg['best_point']:
@@ -4818,7 +4929,7 @@ class Heatmap(object):
 
     # ---- picture ----
 
-    def _make_palette(self, opacity=None):
+    def _make_palette(self, opacity=None, colors=None):
         """RGBA of every cell code; codes COVERED+ are the dimmed ones, GRAD_BASE+ the gradient.
         opacity: the share of see-through the colours get, None: the setting's one."""
         share = self.cfg['alpha'] if opacity is None else opacity
@@ -4827,7 +4938,8 @@ class Heatmap(object):
             dim = max(0.0, min(1.0, float(self.cfg['covered_alpha'])))
         except (TypeError, ValueError):
             dim = 0.0
-        colors = self.cfg['colors']
+        if colors is None:
+            colors = self.cfg['colors']
         pen_rgb = _rgb(colors.get('pen'), _rgb(DEFAULTS['colors']['pen'], (0, 255, 0)))
         mar_rgb = _rgb(colors.get('marginal'), _rgb(DEFAULTS['colors']['marginal'], (255, 255, 0)))
         nop_rgb = _rgb(colors.get('no_pen'), _rgb(DEFAULTS['colors']['no_pen'], (255, 0, 0)))
@@ -4865,21 +4977,13 @@ class Heatmap(object):
         return [b''.join([pal[c] for c in codes[j * gw:(j + 1) * gw]]) for j in xrange(gh)]
 
     def _projection_colours(self):
-        """One grid drives both decals and a translucent, unlit screen tint.
-        Leave the user's other overlays and custom colours alone."""
-        p = self.projector
-        try:
-            boost = min(1.0, max(0.0, float(self.cfg['projection_boost'])))
-        except (ValueError, TypeError):
-            boost = DEFAULTS['projection_boost']
-        # Both the projected decals and their tint ignore the 2D opacity slider.
-        p.colours = self._make_palette(opacity=1.0)
-        if p.colours[RICOCHET][:3] == b'\x88\x00\x00':
-            p.colours[RICOCHET] = b'\xff\x20\x48' + p.colours[RICOCHET][3:]
-        p.tint = None
-        if boost:
-            p.tint = [rgba[:3] + chr(int(ord(rgba[3]) * boost + .5)) for rgba in p.colours]
-            p.tint[SEAM] = p.colours[SEAM]
+        """Use the brighter endpoints for the whole gradient, preserving custom RGBs."""
+        colors = dict(self.cfg['colors'])
+        for key, bright in DECAL_COLORS.iteritems():
+            default = _rgb(DEFAULTS['colors'][key], None)
+            if _rgb(colors.get(key), default) == default:
+                colors[key] = bright
+        self.projector.colours = self._make_palette(opacity=1.0, colors=colors)
 
     def _component(self, tex):
         c = self.comp
@@ -4902,10 +5006,62 @@ class Heatmap(object):
         GUI.addRoot(c)
         return c
 
-    def _needs_png(self, codes, gw, gh, palette):
-        """The grid differs from the picture on the screen: it is to be encoded."""
-        return any(codes) and ((gw, gh, bytes(codes), id(palette)) != self.pic_sig
-                               or self.comp is None)
+    def _render_cells(self, overlay, target, surface, codes, gw, gh, out):
+        """One pass for both renderers, also on low-resolution side targets.
+        Only the sparse screen mask participates in the GUI texture cache."""
+        primary = overlay is self
+        p = overlay.projector
+        screen, palette = codes, self.palette
+        images = {}
+        if surface is not None:
+            try:
+                for _ in surface.textures(codes, p.colours, png_rgba, images, gw):
+                    if time.clock() >= overlay.deadline:
+                        yield
+            except Exception as error:
+                if not p.auto:
+                    self._projection_failed()
+                    return
+                p.unavailable(target.id, error)
+                surface = None
+                images = {}
+            if surface is not None:
+                screen = surface.patches(codes) if p.auto else None
+        png = sig = None
+        if screen is not None and palette is not None and any(screen):
+            sig = (gw, gh, bytes(screen), id(palette))
+            if sig != overlay.pic_sig or overlay.comp is None:
+                rows = []
+                for _ in map_steps(screen, gw, gh, palette, rows):
+                    if time.clock() >= overlay.deadline:
+                        yield
+                png = rows[0]
+                for _ in self._display_map(overlay, '' if primary else 's', png, 3):
+                    yield
+        # The previous decals remain attached while a screen texture loads.
+        # Publish both layers together, without yielding between them.
+        if surface is not None:
+            try:
+                if images:
+                    p.show(target, images)
+                    self._map_written = True
+                else:
+                    p.clear()
+            except Exception as error:
+                if not p.auto:
+                    self._projection_failed()
+                else:
+                    p.unavailable(target.id, error)
+                    overlay._hide()
+                    overlay.pic = overlay.pic_sig = overlay.last_key = None
+                    overlay.next_pass = 0.
+                return
+            if self.cfg['debug'] and images and p.updates % 60 == 1:
+                log('3D grid: %s %dx%d, parts %s, screen cells %d, primary %s' %
+                    (target.id, gw, gh, sorted(images), len(surface.gaps) if p.auto else 0,
+                     primary))
+        overlay.pic_sig = sig
+        out.append(png)
 
     def _publish(self, target, codes, gw, gh, rect, box, mark=None, png=None):
         """Show a finished grid; rect is its place in clip coordinates when the pass began,
@@ -4915,12 +5071,14 @@ class Heatmap(object):
             self._hide()
             return
         p = self.projector
-        projected = p is not None and p.layers and not p.flat
-        if png is not None:
-            self.pic_sig = (gw, gh, bytes(codes), id(p.tint if projected else self.palette))
-        self.published_mode = None
-        if p is not None and p.auto and self.cfg['auto_label']:
-            self.published_mode = '3D' if projected else '2D'
+        mode = None
+        if p is not None and p.auto:
+            mode = ('3D+' if self.pic_sig else '3D') if p.layers else '2D'
+            if self.cfg['debug'] and mode != self.published_mode:
+                flat = gw * gh - self.pic_sig[2].count(b'\x00') if self.pic_sig else 0
+                log('auto map: %s for %s (parts %s, screen cells %d)' %
+                    (mode, target.id, sorted(p.layers), flat))
+        self.published_mode = mode
         self.pic = (target.id, rect, box, mark)
         self._place(self.cur_box or box)
 
@@ -4937,14 +5095,13 @@ class Heatmap(object):
         x = box[0] + (left - then[0]) * kx
         y = box[3] + (top - then[3]) * ky
         sw, sh = GUI.screenResolution()[:2]
-        if self.projector is None or (c is not None and
-                                      (self.projector.flat or self.projector.tint is not None)):
+        if c is not None and self.pic_sig is not None:
             c.position = (x, y, 1.0)
             c.width, c.height = w * kx * 0.5 * sw, h * ky * 0.5 * sh
             c.visible = True
         elif c is not None:
             c.visible = False
-        if self.published_mode is not None:
+        if self.published_mode is not None and self.cfg['auto_label']:
             self._place_mode(box, sw, sh)
         elif self.mode_comp is not None:
             self.mode_comp.visible = False
@@ -4963,7 +5120,7 @@ class Heatmap(object):
             if font is None:
                 return None
             canvas = Canvas(32, 20, (16, 20, 25, 205))
-            colour = (97, 234, 207) if mode == '3D' else (246, 216, 144)
+            colour = (97, 234, 207) if mode.startswith('3D') else (246, 216, 144)
             canvas.text(font, (32 - font.width(mode)) // 2, (20 - font.height) // 2,
                         mode, colour)
             name = 'hm_mode_%s_%d.png' % (mode, os.getpid())
@@ -5035,11 +5192,11 @@ class Heatmap(object):
         if self.mark_comp is not None:
             self.mark_comp.visible = False
 
-    def _hide(self):
+    def _hide(self, keep_decals=False):
         self.published_mode = None
         if self.mode_comp is not None:
             self.mode_comp.visible = False
-        if self.projector is not None and self.projector.target_id is not None:
+        if not keep_decals and self.projector is not None and self.projector.target_id is not None:
             self.projector.clear()
             self.last_key = self.pic = None
             self.next_pass = 0.0
@@ -5047,9 +5204,14 @@ class Heatmap(object):
             self.comp.visible = False
         self._hide_mark()
 
+    def _check_cover(self):
+        """Auto needs the same cover policy for grid cells and between-frame checks."""
+        return not self.cover_failed and (self.cfg['hide_covered'] or
+                                          (self.projector is not None and self.projector.auto))
+
     def _covered(self, target, view):
         """Whether the armor the map shows open has gone behind cover (CoverProbes)."""
-        if not self.cfg['hide_covered'] or self.cover_failed:
+        if not self.probes.points or not self._check_cover():
             return False
         try:
             return self.probes.covered(target, view.pos, self.scene_cover)
@@ -5113,6 +5275,10 @@ class Heatmap(object):
             # eligible until any part of the coloured map is visible again.
             if eid == primary_id and (self.pic is not None or self.last_key is None):
                 continue
+            ov = self.secondaries.get(eid)
+            if (ov is not None and ov.projector is not None and
+                    (ov.pic is not None or ov.projector.layers)):
+                continue  # a visible fragment overrides a coarse wall test
             entity, view = item[0], item[3]
             # skip allies: xray is for enemies only
             try:
@@ -5236,9 +5402,22 @@ class Heatmap(object):
             if chosen is None:
                 chosen = self._nearest_seen(player, now)
         if chosen is not self.target:
+            # Switch resolution, not attachments. Keep the last complete decals
+            # while the new owner builds a grid at the appropriate resolution.
+            p = self.projector if self.cfg['show_all_visible'] else None
             if self.target is not None:
+                if p is not None and p.layers and p.target_id == self.target.id:
+                    old = SecondaryOverlay(self)
+                    p.handoff(old.projector)
+                    self.secondaries[self.target.id] = old
                 self._drop()
             self.target = chosen
+            if p is not None and chosen is not None:
+                prev = self.secondaries.pop(chosen.id, None)
+                if prev is not None:
+                    if prev.projector is not None and prev.projector.layers:
+                        prev.projector.handoff(p)
+                    prev.destroy()
             self.next_pass = 0.0
         return self.target
 
@@ -5508,7 +5687,7 @@ class Heatmap(object):
             t = (boost - 1.0) / (FOCUS_MAX_BOOST - 1.0)   # 0..1
             grid_w = max(grid_w, int(grid_w + (ideal_w - grid_w) * t))
             grid_h = max(grid_h, int(grid_h + (ideal_h - grid_h) * t))
-        if self.projector is not None and not self.projector.flat:
+        if self.projector is not None:
             # Every sample needs the actual part and depth. Limit the prototype's
             # worst-case work independently of the 2D focus boost.
             grid_w, grid_h = min(128, grid_w), min(96, grid_h)
@@ -5622,10 +5801,6 @@ class Heatmap(object):
         gw, gh, left, top, cw, ch = grid
         t0, t1 = span
         cx, cy, cz = view.pos
-        rx, ry, rz = view.right
-        ux, uy, uz = view.up
-        fx, fy, fz = view.fwd
-        tan_x, tan_y = view.tan_x, view.tan_y
         shot_origin = Math.Vector3(*gun)
         margin = max(0.0, float(self.cfg['margin'])) * 100.0
         lo, hi = 100.0 - margin, 100.0 + margin
@@ -5636,7 +5811,7 @@ class Heatmap(object):
         collide = target.appearance.collisions.collideAllWorld
         # cover: the camera's line to a point of the armor against the static scene, as it stood
         # when the pass began (so no drift here: the scene does not move with the target)
-        cover = bool(self.cfg['hide_covered']) and not self.cover_failed
+        cover = self._check_cover()
         trace, space = self.scene_cover.trace, BigWorld.player().spaceID
         kinetic = shell.kind in KINETIC_KINDS
         loss = self.scene_cover.loss
@@ -5652,9 +5827,9 @@ class Heatmap(object):
         hit_mask = bytearray(gw * gh)       # 1 = the camera ray hit the target
         done_mask = bytearray(gw * gh)      # 1 = computed or filled by adaptive skip
         plate_cache = {}                     # (hit signature) -> shot code
-        open_points = []                     # the open cells' points, the target's coordinates
+        open_points = []                     # world points in the pose at pass start
         V3, sqrt, clock = Math.Vector3, math.sqrt, time.clock
-        row_of = foot.row
+        masks, row_of = foot.rows, foot.row
         # the rays are laid out for the target as it stood when the pass began; if it drives on
         # during the pass, the rest of them move along with it
         base = Math.Matrix(target.matrix)
@@ -5664,10 +5839,12 @@ class Heatmap(object):
         drift = None
         frames, hit_cells = 1, 0
         work, slice_start = 0.0, clock()
+        ray_cols, ray_rows = _ray_axes(view, grid)
         surface = None
-        if self.projector is not None and not self.projector.flat:
+        auto = self.projector is not None and self.projector.auto
+        if self.projector is not None:
             try:
-                surface = self.projector.begin(target, view, cw * tan_x)
+                surface = self.projector.begin(target, view, cw * view.tan_x)
                 covered_code = None   # only project the visible surface
             except Exception:
                 self._projection_failed()
@@ -5682,7 +5859,7 @@ class Heatmap(object):
             i = idx % gw
             j = idx // gw
 
-            if not row_of(j)[i]:
+            if not (masks[j] or row_of(j))[i]:
                 # no part of the target there: the ray would miss
                 fill, nbr = True, MISS
                 outside_cells += 1
@@ -5769,10 +5946,9 @@ class Heatmap(object):
                 continue
 
             # ---- cast the ray ----
-            ny = (top - (j + 0.5) * ch) * tan_y
-            nx = (left + (i + 0.5) * cw) * tan_x
-            ax, ay, az = fx + ux * ny, fy + uy * ny, fz + uz * ny
-            dx, dy, dz = ax + rx * nx, ay + ry * nx, az + rz * nx
+            ny, ax, ay, az = ray_rows[j]
+            nx, bx, by, bz = ray_cols[i]
+            dx, dy, dz = ax + bx, ay + by, az + bz
             k = 1.0 / sqrt(dx * dx + dy * dy + dz * dz)
             dx *= k
             dy *= k
@@ -5791,17 +5967,17 @@ class Heatmap(object):
                     camera_part = hits[0][3]
                 # cover first: a cell hidden and not drawn needs no shell
                 clipped = overlap and overlap.blocked(i, j, dx, dy, dz, t0 + d0)
-                if (surface is not None and camera_part not in surface.samples
-                        and self.projector.tint is None):
-                    clipped = True    # decals alone cannot cover track geometry
-                hidden, crossed = False, 0
+                hidden, crossed, patch = False, 0, False
                 if cover and not clipped:
                     seen = t0 + d0 - COVER_GAP    # meters from the camera
                     if seen > 1.0:
                         cam_a = V3(cx + dx, cy + dy, cz + dz)
                         cam_b = V3(cx + dx * seen, cy + dy * seen, cz + dz * seen)
                         try:
-                            crossed = trace(space, cam_a, cam_b, kinetic)
+                            if auto:
+                                crossed, patch = self.projector.cell(self.scene_cover, cam_a, cam_b, kinetic)
+                            else:
+                                crossed = trace(space, cam_a, cam_b, kinetic)
                             hidden = crossed < 0
                             if crossed > 0:
                                 light_cells += 1
@@ -5819,6 +5995,8 @@ class Heatmap(object):
                                         break
                                 except Exception:
                                     pass
+                if surface is not None and not patch and camera_part not in surface.samples:
+                    clipped = True   # no projectable geometry for the tracks
                 if clipped or hidden:
                     covered_cells += 1
                 if clipped or (hidden and covered_code is None):
@@ -5832,12 +6010,11 @@ class Heatmap(object):
                                     pp, rules, lo, hi, plate_cache)
                     if hidden:
                         code |= covered_code
+                    elif cover and _GRAD_CAT[code] in (PEN, MARGINAL):
+                        open_points.append(V3(hx, hy, hz))
                 codes[idx] = code
                 if surface is not None and MISS < code < COVERED:
-                    surface.hit(camera_part, idx, nx, ny, (t0 + d0) * k)
-                if cover and not hidden and _GRAD_CAT[code] in (PEN, MARGINAL):
-                    open_points.append(base_inv.applyPoint(
-                        V3(sx + dx * d0, sy + dy * d0, sz + dz * d0)))
+                    surface.hit(camera_part, idx, nx, ny, (t0 + d0) * k, patch)
             done_mask[idx] = 1
             n_cells += 1
             if not n_cells & batch_mask and clock() > self.deadline:
@@ -5883,63 +6060,21 @@ class Heatmap(object):
                     yield
                     slice_start = clock()
                     frames += 1
-        # the picture, encoded a slice at a time like the rays
-        png = None
-        screen_palette = self.palette
-        if surface is not None:
-            images = {}
-            screen_palette = self.projector.tint
-            try:
-                for _ in surface.textures(codes, self.projector.colours, png_rgba, images, gw):
-                    if clock() >= self.deadline:
-                        work += clock() - slice_start
-                        yield
-                        slice_start = clock()
-                        frames += 1
-            except Exception:
-                self._projection_failed()
-                return
-            if not images and screen_palette is not None:
-                # Only tracks in view: there is no projected layer to reinforce.
-                screen_palette = self.palette
-        if screen_palette is not None and self._needs_png(codes, gw, gh, screen_palette):
-            out = []
-            for _ in map_steps(codes, gw, gh, screen_palette, out):
-                if clock() > self.deadline:
-                    work += clock() - slice_start
-                    yield
-                    slice_start = clock()
-                    frames += 1
-            png = out[0]
-            for _ in self._display_map(self, '', png, 3):
-                work += clock() - slice_start
-                yield
-                slice_start = clock()
-                frames += 1
-        if surface is not None:
-            # No yield between publishing the decals and their matching tint.
-            # A cancelled background texture load must never leave a new decal.
-            try:
-                if images:
-                    self.projector.show(target, images)
-                    self._map_written = True
-                else:
-                    self.projector.clear()
-            except Exception:
-                self._projection_failed()
-                return
-            if self.cfg['debug'] and (self.projector.updates % 60 == 1 or not images):
-                log('3D grid: %s %dx%d, green %d red %d ricochet %d grey %d, '
-                    'hidden %d, parts %s, tint %s' %
-                    (target.id, gw, gh, codes.count(chr(PEN)), codes.count(chr(NO_PEN)),
-                     codes.count(chr(RICOCHET)), codes.count(chr(NO_DAMAGE)), covered_cells,
-                     sorted(images), screen_palette is not None))
+        rendered = []
+        for _ in self._render_cells(self, target, surface, codes, gw, gh, rendered):
+            work += clock() - slice_start
+            yield
+            slice_start = clock()
+            frames += 1
+        if not rendered:
+            return
+        png = rendered[0]
         self.grid = None
         if aim is not None:
             mark = self._marked(found[0], box, (left, top, cw, ch))
             self.mark_disp = aim[0]
             self.grid = (codes, gw, gh, left, top, cw, ch, box, aim[1])
-        self.probes.set(target.id, open_points)
+        self.probes.set(target.id, open_points, base_inv)
         self.silhouette = Silhouette(target.id, codes, hit_mask, (gw, gh, left, top, cw, ch),
                                      foot.anchor, done[0])
         self._publish(target, codes, gw, gh, (left, top, gw * cw, gh * ch), box, mark, png)
@@ -6077,20 +6212,14 @@ class Heatmap(object):
                 self._primary_seen = (target.id, corners, box, view)
                 self.cur_box = box
                 p = self.projector
-                if p is not None and p.auto and p.select(target.id, corners, view, now):
-                    # Preserve the last screen layer until the replacement is
-                    # ready, unless the cover checks below invalidate it first.
-                    p.clear()
-                    if p.tint is None:
-                        self._hide()
-                        self.pic = None
-                        self.probes.clear()
-                    self.job = self.pic_sig = self.last_key = None
+                if (p is not None and p.auto and self.job is None
+                        and p.changed(target.id, corners, view, now, self.scene_cover)):
+                    self.last_key = None
                     self.next_pass = now
-                    self.grid = self.mark_uv = None
                 if self.pic is not None and self.pic[0] == target.id and self._covered(target, view):
                     # the open armor of the map went behind cover: no old picture of it
                     self.pic = self.job = self.last_key = None
+                    self._hide()
                     self.probes.clear()
                     self.next_pass = now
                     self.cover_drops += 1
@@ -6100,7 +6229,7 @@ class Heatmap(object):
                 if self.pic is not None and self.pic[0] == target.id:
                     self._place(box)
                 else:
-                    self._hide()
+                    self._hide(keep_decals=p is not None and p.target_id == target.id)
                 scene = None
                 if self.job is not None and self.job_fine:
                     scene = self._scene(player, target, view, corners, box)
@@ -6334,7 +6463,7 @@ class Heatmap(object):
             if eid == primary_id:
                 continue
             result[eid] = item
-            if len(result) >= MAX_SECONDARY:
+            if self.projector is None and len(result) >= MAX_SECONDARY:
                 break
         return result
 
@@ -6360,7 +6489,7 @@ class Heatmap(object):
             if ov.pic is not None and ov.pic[0] == tid:
                 ov._place(box)
             else:
-                ov._hide()
+                ov._hide(keep_decals=ov.projector is not None and ov.projector.target_id == tid)
         # advance one secondary's job (round-robin)
         tids = sorted(self.secondaries.keys())
         n = len(tids)
@@ -6382,6 +6511,9 @@ class Heatmap(object):
                 else:
                     ov.next_pass = now + STILL_CHECK_PERIOD
             if ov.job is None and now >= ov.next_pass:
+                if (ov.projector is not None and ov.projector.auto
+                        and ov.projector.changed(tid, corners, view, now, self.scene_cover)):
+                    ov.last_key = None
                 scene = self._scene(player, entity, view, corners, box)
                 done = ov.last_key
                 if done is None or scene_moved(done[0], scene):
@@ -6403,7 +6535,11 @@ class Heatmap(object):
                 except StopIteration:
                     ov.job = None
                 except Exception:
-                    ov.job = None
+                    ov.job = ov.last_key = None
+                    ov._hide()
+                    if 'secondary-error' not in self.logged:
+                        self.logged.add('secondary-error')
+                        log('secondary map failed', traceback.format_exc())
                 break
         return True
 
@@ -6439,6 +6575,7 @@ class Heatmap(object):
     # ---- events ----
 
     def _end_projection(self):
+        self._drop_secondaries()
         if self.projector is not None:
             self.projector.clear()
             # Keep the 2D adaptive budget independent of the trial with full raycasts.
@@ -6472,7 +6609,7 @@ class Heatmap(object):
             except Exception:
                 self._projection_failed()
                 return
-        log('primary map: ' + mode.upper())
+        log('map mode: ' + mode.upper())
         if announce:
             _notify('Heatmap: ' + mode.upper())
 
@@ -6494,12 +6631,18 @@ class Heatmap(object):
         cfg = self.cfg
         cfg.update(changes)
         _save_config(self.root, cfg)
+        if len(changes) == 1 and 'fire_line_alpha' in changes:
+            # SpotLight reads it at the next tick. No map or visibility result has changed.
+            self.panel.redraw()
+            return
         self.res = resolution(cfg)
         self.palette = self._make_palette()
-        if (len(changes) == 1 and 'alpha' in changes and self.projector is not None
-                and not self.projector.flat and self.projector.layers):
-            # Keep the active 3D pass and attachments. Secondary maps are always 2D.
-            self._drop_secondaries()
+        if len(changes) == 1 and 'alpha' in changes and self.projector is not None:
+            # Refresh only 2D patches. Keep all attached 3D surfaces live.
+            for overlay in [self] + self.secondaries.values():
+                if overlay.pic_sig is not None or overlay.job is not None:
+                    overlay.job = overlay.last_key = None
+                    overlay.next_pass = 0.
             self.panel.redraw()
             return
         # what is on screen, and a pass under way, were made with the old settings
@@ -6726,13 +6869,14 @@ class CoverProbes(object):
     def clear(self):
         self.target_id, self.points, self.blocked, self.next = None, [], [], 0
 
-    def set(self, target_id, points):
-        """points: the open cells' points of a pass, in the target's coordinates; some of them,
-        spread over the list (it runs from the middle of the grid outward)."""
+    def set(self, target_id, points, inverse):
+        """Select in spiral order first. Transform only the retained world points
+        into vehicle coordinates using the matrix captured at pass start."""
         n = len(points)
         if n > COVER_PROBES:
             points = [points[k * n // COVER_PROBES] for k in xrange(COVER_PROBES)]
-        self.target_id, self.points = target_id, points
+        self.target_id = target_id
+        self.points = [inverse.applyPoint(p) for p in points]
         self.blocked, self.next = [False] * len(points), 0
 
     def covered(self, target, cam, cover):

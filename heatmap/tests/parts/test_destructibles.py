@@ -67,6 +67,28 @@ bad[0] = True
 check(trace([sign]) == -1, 'failed lookup keeps cover')
 bad[0] = False
 
+# Auto probes use the broad scene first, then classify ONLY blocked rays.
+import heatmap_3d as proj
+hm.BigWorld.StickerModel = lambda space: None
+projector = proj.Projector(hm.log)
+masks = []
+def both(space, origin, end, flags):
+    masks.append(flags)
+    return scene(space, origin, end, 128)
+hm.BigWorld.collideSegment = both
+planes[:] = []
+check(projector.cell(cover, a, b, True) == (0, False) and masks == [0],
+      'clear auto cell costs one scene query')
+planes[:] = [sign]
+check(projector.cell(cover, a, b, True) == (1, True),
+      'confirmed light object requests a screen patch')
+check(projector.cell(cover, a, b, False) == (-1, False),
+      'same physical obstacle without passage produces no patch')
+planes.append((16., 107, 'rock'))
+check(projector.cell(cover, a, b, True) == (-1, False),
+      'a second solid wall never gets a 2D patch')
+planes.pop()
+hm.BigWorld.collideSegment = scene
 enemy.matrix.setRotateY(0.)
 enemy.matrix.translation = (0., 0., 35.)
 enemy.turret_yaw = 0.
