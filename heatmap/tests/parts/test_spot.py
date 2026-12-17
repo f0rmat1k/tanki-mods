@@ -279,6 +279,41 @@ def diagonal_pixels(aimed):
     return True
 
 
+def check_aim_toggle(end):
+    """Change only the colour option with the target and camera stationary."""
+    original = hm.gun_line
+    reads = []
+
+    def trace_gun(vehicle):
+        reads.append(vehicle.id)
+        return original(vehicle)
+
+    before = lines()
+    side, count_tex = arrow(), g.spot.count_comp.textureName
+    action = ('toggle', 'fire_line_aim')
+    game.handleKeyEvent(PANEL_KEY)
+    hm.gun_line = trace_gun
+    try:
+        check(click(action) and g.cfg['fire_line_aim'] is False
+              and saved()['fire_line_aim'] is False, 'the panel saves the aim colour toggle off')
+        frames(3)
+        check(not reads and lines() == before and has_line(before[0], center, end),
+              'the same line turns green without any gun node reads')
+        settings = saved()
+        check(in_line() == 1 and g.spot.count_comp.textureName == count_tex and arrow() == side
+              and settings['fire_count'] and settings['fire_line_width'] == 6
+              and settings['fire_line_alpha'] == 0.65,
+              'the count, arrow, width and transparency are unchanged')
+        check(click(action) and g.cfg['fire_line_aim'] is True
+              and saved()['fire_line_aim'] is True, 'the panel saves the aim colour toggle on')
+        frames(3)
+        check(spotter.id in reads and lines() == before and has_line(before[0], center, end, aimed=True)
+              and in_line() == 1 and arrow() == side, 'the same stationary line turns red again')
+    finally:
+        hm.gun_line = original
+        game.handleKeyEvent(KeyEvent(1))
+
+
 check(diagonal_pixels(False) and diagonal_pixels(True),
       'green and red diagonals have the requested opacity and transparent corners')
 check(lines() and g.spot.lines_on and arrow() is None, 'in the central area: lines without arrow')
@@ -291,6 +326,76 @@ center = ((1. + number.position[0])*960 + number.width*.5,
 check(len(ls) == 1 and ls[0].width == 6 and has_line(ls[0], center, (960., 540.), aimed=True)
       and ls[0].position[2] > number.position[2],
       'the aiming enemy gets a red 6 px line from behind the centre of the number')
+check(hm.DEFAULTS['fire_line_aim'] is True and g.cfg['fire_line_aim'] is True
+      and saved()['fire_line_aim'] is True, 'aim colour defaults to on for existing settings')
+check_aim_toggle((960., 540.))
+
+
+def green_or_red(x, y):
+    """Sample the counter line components in screen pixels, independent of the scene."""
+    for c in lines():
+        left, top = (1 + c.position[0]) * 960, (1 - c.position[1]) * 540
+        if left <= x < left + c.width and top <= y < top + c.height:
+            w, h, rgba = sprite_pixels(c)
+            i = int((x-left) * w / c.width)
+            j = int((y-top) * h / c.height)
+            k = 4 * (j * w + i)
+            if ord(rgba[k+3]):
+                return tuple(bytearray(rgba[k:k+4]))
+    return (0, 0, 0, 0)
+
+
+plain_tex = ls[0].textureName
+g.apply_settings({'fire_line_clear': True})
+frames(2)
+red_pixels = [green_or_red(960, 540 + d) for d in (0, 40, 65, 80, 95, 105, 130)]
+check([p[3] for p in red_pixels[:2]] == [0, 0] and
+      0 < red_pixels[2][3] < red_pixels[3][3] < red_pixels[4][3] < 166 and
+      red_pixels[-2:] == [(255, 55, 45, 166)]*2 and in_line() == 1 and number.visible,
+      'the centre is clear, the red stroke fades smoothly to its original opacity outside')
+g.apply_settings({'fire_line_aim': False})
+frames(2)
+check(green_or_red(960, 620) == (45, 255, 65, red_pixels[3][3]),
+      'the same fade applies to green lines')
+g.apply_settings({'fire_line_radius': 150})
+frames(2)
+check(green_or_red(960, 620)[3] == 0 and green_or_red(960, 700)[3] == 166,
+      'changing the radius updates a stationary stroke without touching the camera')
+g.apply_settings({'fire_line_radius': 100})
+cross = [960., 540.]
+STATE.player.guiSessionProvider = Obj(shared=Obj(crosshair=Obj(getPosition=lambda: tuple(cross))))
+try:
+    cross[:] = (1200., 540.)
+    frames(2)
+    check(has_line(lines()[0], center, (960., 540.)),
+          'moving the actual reticle away restores the whole stationary line')
+    cross[:] = (960., 540.)
+    frames(2)
+    check(green_or_red(960, 550)[3] == 0,
+          'the cache follows reticle movement even with fixed endpoints')
+    g.spot._show_lines([(0., .6, True)], 166)
+    check(len(lines()) == 2 and green_or_red(960, 540)[3] == 0 and
+          0 < green_or_red(960, 460)[3] < 166 and
+          green_or_red(960, 400) == green_or_red(960, 660) == (255, 55, 45, 166),
+          'a crossing line comes back at full opacity on the other side of the circle')
+    cross[:] = (center[0]+300., center[1])
+    g.spot._show_lines([(1., None, False)], 166)
+    check(len(lines()) == 2 and green_or_red(1260, center[1])[3] == 0 and
+          0 < green_or_red(1340, center[1])[3] < 166 and
+          green_or_red(1900, center[1]) == (45, 255, 65, 166),
+          'the horizontal off-screen indicator has a gap and remains visible at the edge')
+    cross[:] = center
+    g.spot._show_lines([(.01, 1.-center[1]/540., True)], 166)
+    check(not lines() and number.visible, 'a whole line inside the centre disappears without the count')
+    cross[:] = (0., 0.)
+    check(hm.clear_zone(g.cfg, 5120, 1440) == (2560., 720., 100.*1440/1080.),
+          'invalid crosshair coordinates fall back to the middle, radius follows height only')
+finally:
+    del STATE.player.guiSessionProvider
+g.apply_settings({'fire_line_clear': False, 'fire_line_aim': True})
+frames(3)
+check(lines() == ls and ls[0].textureName == plain_tex,
+      'disabling the clear zone reuses the original unmodified texture')
 previous_state = g.spot.line_state
 frames(5)
 check(g.spot.line_state is previous_state, 'the GUI is untouched while line endpoints stand still')
@@ -353,9 +458,9 @@ check(not list(hm.line_layout((960, 540), 960, 540, 1920, 1080, 3)) and
       next(hm.line_layout((960, 540), 960, -2000, 1920, 1080, 3))[3] == 540,
       'zero length is skipped and vertical lines clip at the top and bottom')
 tiles = list(hm.line_layout((2560, 952), 5120, 0, 5120, 1440, 1))
-check(len(tiles) > 1 and all(-256 <= s < 0 for x, y, w, h, s in tiles) and
+check(len(tiles) > 1 and all(-256 <= s < 0 for x, y, w, h, s, _, _ in tiles) and
       all(abs((x-2560)*952 - (952-y-h)*2560) < .01 and
-          abs((x+w-2560)*952 - (952-y)*2560) < .01 for x, y, w, h, s in tiles) and
+          abs((x+w-2560)*952 - (952-y)*2560) < .01 for x, y, w, h, s, _, _ in tiles) and
       all(a[0]+a[2] > b[0] for a, b in zip(tiles, tiles[1:])),
       'thin ultrawide line uses bounded, collinear, overlapping diagonal sprites')
 g.apply_settings({'fire_line_width': 10})
@@ -442,6 +547,7 @@ ox, oy = center
 edge_y = oy + ((1. - py) * 540 - oy) * (1920. - ox) / ((1. + px) * 960 - ox)
 check(arrow() == 'right' and len(ls) == 1 and has_line(ls[0], (ox, oy), (1920., edge_y), aimed=True),
       'an aiming target beyond the right edge keeps its red diagonal up to the screen edge')
+check_aim_toggle((1920., edge_y))
 g.apply_settings({'fire_area': 0})
 STATE.cam = look_at((0.0, 6.0, -12.0), (-20.0, 1.5, 22.0))      # on the screen, a little right
 frames(30)

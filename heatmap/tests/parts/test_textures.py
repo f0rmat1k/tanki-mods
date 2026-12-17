@@ -24,6 +24,12 @@ check(warm and max(bursts) == 1 and not any(c in ROOTS for c in g._icons),
 check(g.spot._number_texture(1, 1.)[0] in warm and g.spot._line_texture() in warm
       and g.spot._line_texture(aimed=True) in warm and g.threats._texture('gold') in warm,
       'the first count, both line colours and the threat marker are resident before spotting')
+g.apply_settings({'fire_line_aim': False})
+green_only = set(g._icon_textures())
+check(g.spot._line_texture() in green_only and g.spot._line_texture(32) in green_only
+      and not any(tex in green_only for (_, _, aimed, _), (tex, _, _) in g.spot.line_tex.items()
+                  if aimed), 'disabling red lines skips all red line textures during warmup')
+g.apply_settings({'fire_line_aim': True})
 
 pending = []
 ready = set()

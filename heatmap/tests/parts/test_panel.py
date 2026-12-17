@@ -25,6 +25,8 @@ x = hm.P_PAD + font.width(u'Тепловая карта пробития') + 10
 expected = hm.Canvas(font.width(version), hm.P_HEADER, hm.P_HEADER_BG)
 expected.text(font, 0, (hm.P_HEADER - font.height) // 2, version, hm.P_VALUE)
 pw, ph, px = image_rgba(open(os.path.join(OUT, 'panel_battle.png'), 'rb').read())
+check(ph <= 720 and all(0 <= r[1] < r[3] <= ph for r, a in g.panel.hits),
+      'the whole panel including the clear zone controls fits at 720p')
 check(x + expected.w < pw - 34 and all(
     px[(y * pw + x)*4:(y * pw + x + expected.w)*4] ==
     expected.px[y*expected.w*4:(y+1)*expected.w*4] for y in xrange(hm.P_HEADER)),
@@ -34,6 +36,11 @@ frames(300)
 check(comp.visible and g.target is enemy, 'map held on the target while the panel is open')
 del PUBLISHED[:]
 old_sig = g.pic_sig
+check(g.cfg['fire_line_aim'] is True and saved()['fire_line_aim'] is True,
+      'older settings keep red lines enabled by default')
+check(click(('toggle', 'fire_line_aim')) and saved()['fire_line_aim'] is False
+      and g.pic_sig == old_sig and g.target is enemy and comp.visible,
+      'changing the red line toggle keeps the current target and map')
 check(click(('step', 'fire_line_alpha', 5)) and saved()['fire_line_alpha'] == 0.6
       and g.cfg['alpha'] == 0.5 and g.pic_sig == old_sig and comp.visible,
       'counter line transparency has its own buttons and leaves the map in place')
@@ -63,6 +70,39 @@ check(g.panel.slider is None and saved()['fire_line_width'] == 12 and
 check(g.cfg['fire_line_alpha'] == 0.6 and g.cfg['alpha'] == 0.5 and g.target is enemy
       and g.pic_sig == old_sig and not PUBLISHED and comp.visible,
       'width changes preserve the target, map and both transparency values')
+check(saved()['fire_line_clear'] is False and g.cfg['fire_line_clear'] is False and
+      hm.line_radius({}) == g.cfg['fire_line_radius'] == saved()['fire_line_radius'] == 100,
+      'the clear zone defaults to off with a radius of 100 px at 1080p')
+for raw, wanted in ((None, 100), (True, 100), ([], 100), ('bad', 100), (float('nan'), 100),
+                    ('Infinity', 100), (10 ** 400, 100), ('136', 140), (0, 30), (300, 240)):
+    with open(CONFIG, 'w') as f:
+        json.dump(dict(g.cfg, fire_line_radius=raw), f)
+    repaired = hm._load_config(ROOT)
+    assert hm.line_radius({'fire_line_radius': raw}) == repaired['fire_line_radius'] == wanted
+    assert saved()['fire_line_radius'] == wanted and type(saved()['fire_line_radius']) is int
+check(click(('step', 'fire_line_radius', 10)) and saved()['fire_line_radius'] == 110 and
+      click(('step', 'fire_line_radius', -10)) and saved()['fire_line_radius'] == 100,
+      'the radius buttons step by 10 px even while the clear zone is disabled')
+radius_slider = next(a for r, a in g.panel.hits if a[:2] == ('slider', 'fire_line_radius'))
+check(click(radius_slider, at=0.01) and saved()['fire_line_radius'] == 30 and
+      click(('step', 'fire_line_radius', -10)) and g.cfg['fire_line_radius'] == 30,
+      'minimum clear radius is 30 px')
+HELD.add(256)
+check(click(radius_slider, at=0.99) and saved()['fire_line_radius'] == 240,
+      'maximum clear radius is 240 px')
+x = g.panel.rect[0] + radius_slider[2] + (radius_slider[3] - radius_slider[2]) * 0.61
+CURSOR.position = (x / 960.0 - 1.0, CURSOR.position[1])
+frames(3)
+HELD.clear()
+frames(2)
+check(g.panel.slider is None and saved()['fire_line_radius'] == 160 and
+      saved()['fire_line_clear'] is False, 'dragging the radius snaps to 10 px without enabling it')
+for enabled in (True, False, True):
+    check(click(('toggle', 'fire_line_clear')) and saved()['fire_line_clear'] is enabled
+          and saved()['fire_line_radius'] == 160 and g.cfg['fire_line_aim'] is False
+          and g.cfg['fire_line_width'] == 12 and g.cfg['fire_line_alpha'] == 0.6
+          and g.target is enemy and g.pic_sig == old_sig and not PUBLISHED and comp.visible,
+          'clear zone %s preserves the map, target, radius and other line settings' % enabled)
 check(click(('step', 'alpha', 5)) is True and g.cfg['alpha'] == 0.45 and saved()['alpha'] == 0.45,
       'transparency + : 50%% -> 55%% (alpha %r), saved' % g.cfg['alpha'])
 frames(600)
@@ -350,8 +390,11 @@ check(click(('toggle', 'enabled')) is True and not g.cfg['enabled'] and not comp
       'off from the panel hides the map')
 panel_png('panel_off.png')
 check(click(('reset',)) is True and g.cfg['enabled'] and g.cfg['alpha'] == 0.5
+      and saved()['fire_line_aim'] is True
       and g.cfg['fire_line_alpha'] == hm.DEFAULTS['fire_line_alpha']
       and saved()['fire_line_width'] == g.cfg['fire_line_width'] == 6
+      and saved()['fire_line_clear'] is False and g.cfg['fire_line_clear'] is False
+      and saved()['fire_line_radius'] == g.cfg['fire_line_radius'] == 100
       and g.res[6] == 5 and g.cfg['hide_covered']
       and not g.cfg['show_allies'] and not g.cfg['show_all_visible'],
       'defaults button')
@@ -394,6 +437,11 @@ check(click(('step', 'alpha', -5)) is True and g.cfg['alpha'] == 0.55 and saved(
       'transparency - in the hangar')
 check(click(width_slider, at=0.73) and saved()['fire_line_width'] == 9,
       'the width slider in the hangar stores a whole number of pixels')
+check(click(('toggle', 'fire_line_aim')) and saved()['fire_line_aim'] is False,
+      'red lines can be disabled from the hangar')
+check(click(('toggle', 'fire_line_clear')) and saved()['fire_line_clear'] is True and
+      click(radius_slider, at=0.99) and saved()['fire_line_radius'] == 240,
+      'the clear zone and its radius can be set from the hangar')
 check(click(q_slider(), at=3.0 / 9.0) and saved()['quality'] == 4, 'the quality slider in the hangar')
 check(click(('render_mode', 'auto')) and saved()['render_mode'] == 'auto'
       and g.projector is None, 'hangar saves auto without touching the 3D scene')
@@ -403,7 +451,8 @@ panel_png('panel_hangar.png')
 STATE.player = avatar
 EVENTS.onAvatarReady()
 check(not g.panel.visible and g.res[6] == 4 and g.cfg['alpha'] == 0.55
-      and g.cfg['fire_line_width'] == 9,
+      and g.cfg['fire_line_width'] == 9 and g.cfg['fire_line_aim'] is False
+      and g.cfg['fire_line_clear'] is True and g.cfg['fire_line_radius'] == 240,
       'hangar settings are used in the next battle')
 STATE.target = enemy
 frames(600)

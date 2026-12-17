@@ -108,7 +108,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.30.0'
+__version__ = '1.31.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -163,8 +163,11 @@ DEFAULTS = {
                               # player fires, whichever first
     'fire_count': True,       # over it (or its place): how many enemies your gun has a clear
                               # line to, green for 1-2, red for 3 and more
+    'fire_line_aim': True,    # red lines to counted enemies aiming at us
     'fire_line_alpha': 0.65,  # opacity of the lines only; 0 keeps the count and arrow
     'fire_line_width': 6,     # pixels at 1080p, scaled with the screen height
+    'fire_line_clear': False, # leave a clear circle around the crosshair
+    'fire_line_radius': 100,  # radius of the circle in pixels at 1080p
     'fire_area': 1600,        # pixels (on a screen 1080 lines high) across the crosshair: with
                               # none of those enemies there, an arrow beside the count shows the
                               # side to turn to for the nearest of them
@@ -376,24 +379,30 @@ def opacity(cfg, key):
     return max(0.0, min(1.0, value))
 
 
-FIRE_LINE_MIN, FIRE_LINE_MAX = 1, 12
+# Minimum, maximum and step in pixels at 1080p.
+LINE_PIXEL_RANGES = {'fire_line_width': (1, 12, 1), 'fire_line_radius': (30, 240, 10)}
 
 
-def _width_pixels(value):
-    return int(round(max(FIRE_LINE_MIN, min(FIRE_LINE_MAX, value))))
-
-
-def line_width(cfg):
-    """Whole pixels at 1080p, including when a hand-edited setting is invalid."""
-    value = cfg.get('fire_line_width')
+def _line_pixels(key, value):
+    """Keep the settings file, buttons and draggable sliders on the same steps."""
     if not isinstance(value, bool):
         try:
             value = float(value)
             if not math.isnan(value) and not math.isinf(value):
-                return _width_pixels(value)
+                lo, hi, step = LINE_PIXEL_RANGES[key]
+                value = max(lo, min(hi, value))
+                return lo + int(round((value - lo) / float(step))) * step
         except (TypeError, ValueError, OverflowError):
             pass
-    return DEFAULTS['fire_line_width']
+    return DEFAULTS[key]
+
+
+def line_width(cfg):
+    return _line_pixels('fire_line_width', cfg.get('fire_line_width'))
+
+
+def line_radius(cfg):
+    return _line_pixels('fire_line_radius', cfg.get('fire_line_radius'))
 
 
 def _load_config(root):
@@ -454,10 +463,11 @@ def _load_config(root):
             if cfg['fire_line_alpha'] != line_alpha:
                 cfg['fire_line_alpha'] = line_alpha
                 rewrite = True
-            width = line_width(cfg)
-            if type(cfg['fire_line_width']) is not int or cfg['fire_line_width'] != width:
-                cfg['fire_line_width'] = width
-                rewrite = True
+            for key in LINE_PIXEL_RANGES:
+                pixels = _line_pixels(key, cfg[key])
+                if type(cfg[key]) is not int or cfg[key] != pixels:
+                    cfg[key] = pixels
+                    rewrite = True
             if isinstance(colors, dict):
                 cfg['colors'].update(colors)
             cfg['_help'] = DEFAULTS['_help']
@@ -1672,7 +1682,7 @@ FONT_PATHS = ('mods/heatmap/font.bin', 'mods/penmap/font.bin', 'mods/gun_marks/f
               'mods/shell_cost/font.bin')
 PANEL_W = 480
 P_PAD = 16
-P_ROW = 30
+P_ROW = 29
 P_HEADER = 36
 P_HINT_ROW = 22
 P_FOOTER = 92
@@ -1688,10 +1698,11 @@ P_BUTTON = (59, 63, 69, 255)
 LEGEND = (('pen', u'пробитие'), ('marginal', u'на грани'), ('no_pen', u'нет'),
           ('ricochet', u'рикошет'), ('no_damage', u'без урона'))
 # what "defaults" in the panel puts back
+PANEL_LINE_KEYS = ('fire_line_aim', 'fire_line_alpha', 'fire_line_width',
+                   'fire_line_clear', 'fire_line_radius')
 PANEL_DEFAULTS = ('enabled', 'quality', 'render_mode') + TUNING_KEYS + ('alpha', 'hide_covered',
                   'best_point', 'show_allies', 'show_all_visible', 'xray', 'threat_marks',
-                  'clip_marks', 'fire_count', 'fire_line_alpha',
-                  'fire_line_width', 'own_front')
+                  'clip_marks', 'fire_count', 'own_front') + PANEL_LINE_KEYS
 TRANSPARENCY_STEP = 5     # percent
 
 
@@ -1813,7 +1824,7 @@ def render_panel(cfg, res, font, measured=None):
     W, PAD, ROW = PANEL_W, P_PAD, P_ROW
     th = font.height if font is not None else 14
     width = font.width if font is not None else (lambda text: 0)
-    h = P_HEADER + 8 + ROW * 16 + P_HINT_ROW + P_FOOTER
+    h = P_HEADER + 8 + ROW * 19 + P_HINT_ROW + P_FOOTER
     c = Canvas(W, h, P_BG)
     hits = []
 
@@ -1853,6 +1864,11 @@ def render_panel(cfg, res, font, measured=None):
         percent = transparency(cfg, key)
         stepped_slider(y, key, label, u'%d%%' % percent, percent / 100.0, TRANSPARENCY_STEP)
         return percent
+
+    def pixel_row(y, key, label):
+        lo, hi, step = LINE_PIXEL_RANGES[key]
+        pixels = _line_pixels(key, cfg[key])
+        stepped_slider(y, key, label, u'%d px' % pixels, (pixels - lo) / float(hi - lo), step)
 
     c.rect(0, 0, W, P_HEADER, P_HEADER_BG)
     title = u'Тепловая карта пробития'
@@ -1941,11 +1957,15 @@ def render_panel(cfg, res, font, measured=None):
     y += ROW
     toggle(y, 'fire_count', u'Счётчик врагов на линии огня')
     y += ROW
+    toggle(y, 'fire_line_aim', u'Те, кто целится в меня, рисуются красным')
+    y += ROW
     transparency_row(y, 'fire_line_alpha', u'Прозрачность линий')
     y += ROW
-    pixels = line_width(cfg)
-    stepped_slider(y, 'fire_line_width', u'Толщина линий', u'%d px' % pixels,
-                   (pixels - FIRE_LINE_MIN) / float(FIRE_LINE_MAX - FIRE_LINE_MIN), 1)
+    pixel_row(y, 'fire_line_width', u'Толщина линий')
+    y += ROW
+    toggle(y, 'fire_line_clear', u'Чистая зона прицела')
+    y += ROW
+    pixel_row(y, 'fire_line_radius', u'Радиус зоны')
     y += ROW
     toggle(y, 'own_front', u'В отсчёте: карта пробития своего танка')
     y += ROW
@@ -2170,8 +2190,8 @@ class Panel(object):
             changes = {action[1]: not cfg[action[1]]}
         elif kind == 'step':
             key = action[1]
-            if key == 'fire_line_width':
-                changes = {key: _width_pixels(line_width(cfg) + action[2])}
+            if key in LINE_PIXEL_RANGES:
+                changes = {key: _line_pixels(key, cfg[key]) + action[2]}
             else:
                 changes = {key: alpha_of(transparency(cfg, key) + action[2])}
         elif kind == 'slider':
@@ -2200,8 +2220,9 @@ class Panel(object):
         percent = (x - x0) * 100.0 / (x1 - x0)
         if key in ('alpha', 'fire_line_alpha'):
             return {key: alpha_of(percent)}
-        if key == 'fire_line_width':
-            return {key: _width_pixels(FIRE_LINE_MIN + (FIRE_LINE_MAX - FIRE_LINE_MIN) * percent / 100.0)}
+        if key in LINE_PIXEL_RANGES:
+            lo, hi, step = LINE_PIXEL_RANGES[key]
+            return {key: _line_pixels(key, lo + (hi - lo) * percent / 100.0)}
         if key == 'quality':
             q = int(round(percent / 100.0 * 9.0 + 1.0))
             q = min(max(q, 1), 10)
@@ -3831,28 +3852,44 @@ COUNT_TICK = 0.05         # seconds between looks at most while the count is on:
                           # follows the camera
 
 
-def line_png(stroke, alpha, aimed=False):
+def line_png(stroke, alpha, aimed=False, fade=None):
     """A regular RGBA sprite. The client can ignore both custom UVs and GUI tint."""
     rgb = LINE_AIM_RGB if aimed else LINE_RGB
     ink = struct.pack('4B', *(rgb + (alpha,)))
-    if not stroke:
+    if not stroke and fade is None:
         return png_rgba(4, 4, [ink * 4] * 4), 4, 4
     # 3 coloured texels per row. Supersample small sprites to keep steep
     # diagonals smooth when one dimension is stretched across the screen.
-    scale = (160 // abs(stroke)) | 1   # odd so the centre texel has equal margins
-    size = abs(stroke) * scale
+    scale = ((96 if fade else 160) // max(1, abs(stroke))) | 1
+    size = abs(stroke) * scale if stroke else 96
+    ramp = None
+    if fade:
+        # A fade is part of the cached sprite, never an opaque cover over the game.
+        horizontal, reverse, span, low, high = fade
+        ramp = []
+        for i in xrange(size):
+            u = min(1., (i + .5) * 32. / (size * span))
+            level = low + (high - low) * u * u * (3. - 2. * u)
+            ramp.append(ink[:3] + chr(int(round(alpha * level / 8.))))
+        if reverse:
+            ramp.reverse()
+        if not stroke:
+            if horizontal:
+                return png_rgba(size, 4, [b''.join(ramp)] * 4), size, 4
+            return png_rgba(4, size, [pixel * 4 for pixel in ramp]), 4, size
     radius = (3 * scale) // 2
     blank = ink[:3] + b'\x00'
     rows = []
     for y in xrange(size):
         x = y if stroke > 0 else size - 1 - y
         left, right = max(0, x - radius), min(size, x + radius + 1)
-        rows.append(blank * left + ink * (right - left) + blank * (size - right))
+        paint = ramp[y] if ramp else ink
+        rows.append(blank * left + paint * (right - left) + blank * (size - right))
     return png_rgba(size, size, rows), size, size
 
 
 def line_layout(origin, x, y, sw, sh, width):
-    """Yield (left, top, width, height, sprite) along one clipped straight line."""
+    """Yield each sprite's rectangle, shape and start/end distances along the line."""
     ox, oy = origin
     dx, dy = x - ox, y - oy
     # A target just in front of the camera may project thousands of screens away.
@@ -3870,7 +3907,7 @@ def line_layout(origin, x, y, sw, sh, width):
     span = abs(dx * dy) / length
     if span < width:
         w, h = (width, abs(dy)) if abs(dx) < abs(dy) else (abs(dx), width)
-        yield ox + (dx - w) * .5, oy + (dy - h) * .5, w, h, 0
+        yield ox + (dx - w) * .5, oy + (dy - h) * .5, w, h, 0, 0., length
         return
     ideal = 3.0 * span / width
     parts = int(math.ceil(ideal / (LINE_TILE - 3)))
@@ -3886,7 +3923,73 @@ def line_layout(origin, x, y, sw, sh, width):
         a = max(0., float(i) / parts - pad)
         b = min(1., float(i + 1) / parts + pad)
         yield (ox + dx * (a if dx > 0 else b), oy + dy * (a if dy > 0 else b),
-               abs(dx) * (b - a), abs(dy) * (b - a), sprite)
+               abs(dx) * (b - a), abs(dy) * (b - a), sprite, a * length, b * length)
+
+
+def clear_zone(cfg, sw, sh):
+    """Crosshair centre in screen pixels and the outer radius of the fade."""
+    if not cfg['fire_line_clear']:
+        return None
+    cx, cy = sw * .5, sh * .5
+    try:
+        x, y = BigWorld.player().guiSessionProvider.shared.crosshair.getPosition()
+        if 0 < x < sw and 0 < y < sh:
+            cx, cy = x, y
+    except Exception:
+        pass
+    return cx, cy, line_radius(cfg) * sh / 1080.
+
+
+def _zone_segments(origin, x, y, zone):
+    """Split at the clear inner disc. Describe both sides from the gap outwards."""
+    cx, cy, radius = zone
+    ox, oy = origin
+    dx, dy = x - ox, y - oy
+    length = math.hypot(dx, dy)
+    if length < 1.:
+        return
+    dx, dy = dx / length, dy / length
+    # Distance along the line to the closest point, and perpendicular distance
+    # to the reticle. Use screen pixels to keep the circle round on ultrawide.
+    along = (cx - ox) * dx + (cy - oy) * dy
+    across = abs((cx - ox) * dy - (cy - oy) * dx)
+    outer = math.sqrt(max(0., radius * radius - across * across))
+    if not outer or along + outer <= 0. or along - outer >= length:
+        yield origin, x, y, None
+        return
+    core = radius * .6
+    inner = math.sqrt(max(0., core * core - across * across))
+    for sign, start, end in ((-1, along - length, along), (1, -along, length - along)):
+        start = max(start, inner)
+        if end > start:
+            a = along + sign * start
+            first = (ox + dx * a, oy + dy * a)
+            last = origin if sign < 0 else (x, y)
+            yield first, last[0], last[1], (start, across, outer, core, radius)
+
+
+def counter_line(origin, x, y, sw, sh, width, zone):
+    """Fade only the parts of the line inside the crosshair's outer circle."""
+    segments = _zone_segments(origin, x, y, zone) if zone else ((origin, x, y, None),)
+    for first, ex, ey, band in segments:
+        for l, t, w, h, stroke, a, b in line_layout(first, ex, ey, sw, sh, width):
+            fade = None
+            if band:
+                start, across, outer, core, radius = band
+                near, far = start + a, start + b
+                if near < outer:
+                    # Quantise the gradient, not the endpoints. Small movements
+                    # reuse the same PNG. A grazing line only fades partway.
+                    span = max(1, min(32, int(round(32 * (outer-near) / (far-near)))))
+                    low = int(round(8 * (math.hypot(near, across)-core) / (radius-core)))
+                    high = min(8, int(round(8 * (math.hypot(far, across)-core) / (radius-core))))
+                    if high <= 0:
+                        continue
+                    if low < 8:
+                        horizontal = not stroke and abs(ex-first[0]) > abs(ey-first[1])
+                        reverse = ex < first[0] if horizontal else ey < first[1]
+                        fade = (horizontal, reverse, span, low, high)
+            yield l, t, w, h, stroke, fade
 
 
 def arrow_png(h, rgb, side):
@@ -4207,7 +4310,7 @@ class SpotLight(object):
         self.line_state = None    # avoid touching the GUI for unmoved lines
         self.line_failed = False  # unsupported GUI: skip the lines until next battle
         self.count_center = None  # centre of the number in screen pixels
-        self.line_tex = {}        # (signed diagonal size, opacity, aimed) -> (texture, w, h)
+        self.line_tex = {}        # (diagonal, opacity, aimed, fade) -> (texture, w, h)
         self.lines_on = False     # lines on the screen now: they are moved every frame
         self.arrow_tex = {}       # (side, colour) -> (texture, w, h)
         self.count_tex = {}       # how many -> (texture, w, h)
@@ -4345,7 +4448,7 @@ class SpotLight(object):
             alpha = int(round(255 * opacity(self.owner.cfg, 'fire_line_alpha')))
             draw = alpha and not self.line_failed
             player_point = None
-            if draw and me is not None:
+            if draw and self.owner.cfg['fire_line_aim'] and me is not None:
                 try:
                     p = me.position
                     player_point = (p.x, p.y + 1.2, p.z)
@@ -4400,14 +4503,15 @@ class SpotLight(object):
             sw, sh = GUI.screenResolution()[:2]
             origin = self.count_center
             lw = max(1.0, round(line_width(self.owner.cfg) * sh / 1080.0))
-            state = (targets, alpha, lw, origin, sw, sh)
+            zone = clear_zone(self.owner.cfg, sw, sh)
+            state = (targets, alpha, lw, origin, sw, sh, zone)
             if self.line_state == state:
                 return
             for px, py, aimed in targets:
                 x = (px + 1.0) * 0.5 * sw
                 y = origin[1] if py is None else (1.0 - py) * 0.5 * sh
-                for left, top, w, h, stroke in line_layout(origin, x, y, sw, sh, lw):
-                    tex = self._line_texture(stroke, alpha, aimed)
+                for left, top, w, h, stroke, fade in counter_line(origin, x, y, sw, sh, lw, zone):
+                    tex = self._line_texture(stroke, alpha, aimed, fade)
                     if used == len(self.line_comps):
                         c = ThreatMarks._new_comp(tex)
                         self.line_comps.append(c)
@@ -4600,13 +4704,14 @@ class SpotLight(object):
         c.position = (x / sw * 2.0 - 1.0, 1.0 - (bottom - h) / sh * 2.0, LIGHT_Z)
         c.visible = True
 
-    def _line_texture(self, stroke=0, alpha=None, aimed=False):
+    def _line_texture(self, stroke=0, alpha=None, aimed=False, fade=None):
         if alpha is None:
             alpha = int(round(255 * opacity(self.owner.cfg, 'fire_line_alpha')))
-        key = (stroke, alpha, aimed)
+        key = (stroke, alpha, aimed, fade)
         if key not in self.line_tex:
-            name = 'hm_line_%d_%d_%d_%d.png' % (os.getpid(), stroke, alpha, aimed)
-            self._picture(self.line_tex, key, name, lambda: line_png(stroke, alpha, aimed))
+            suffix = '_%d%d_%d_%d%d' % fade if fade else ''
+            name = 'hm_line_%d_%d_%d_%d%s.png' % (os.getpid(), stroke, alpha, aimed, suffix)
+            self._picture(self.line_tex, key, name, lambda: line_png(stroke, alpha, aimed, fade))
         return self.line_tex[key][0]
 
     def _number_texture(self, count, k):
@@ -4824,7 +4929,8 @@ class Heatmap(object):
             k = GUI.screenResolution()[1] / 1080.0
             if self.cfg['fire_line_alpha']:
                 yield self.spot._line_texture()
-                yield self.spot._line_texture(aimed=True)
+                if self.cfg['fire_line_aim']:
+                    yield self.spot._line_texture(aimed=True)
             for count in (1, 2, 3, 4, 5):
                 tex, _, h = self.spot._number_texture(count, k)
                 yield tex
@@ -4846,6 +4952,8 @@ class Heatmap(object):
             for size in (32, 48, 64, 80, 16, 24, 96, 112, 128, 40, 56, 20, 28,
                          12, 14, 10, 8, 7, 6, 5, 4, 3, 160, 192, 224, 256):
                 for aimed in (False, True):
+                    if aimed and not self.cfg['fire_line_aim']:
+                        continue
                     yield self.spot._line_texture(size, aimed=aimed)
                     yield self.spot._line_texture(-size, aimed=aimed)
 
@@ -6681,10 +6789,11 @@ class Heatmap(object):
         """Settings changed by a hotkey or in the panel: store them and draw with them at once."""
         cfg = self.cfg
         cfg.update(changes)
-        if 'fire_line_width' in changes:
-            cfg['fire_line_width'] = line_width(cfg)
+        for key in LINE_PIXEL_RANGES:
+            if key in changes:
+                cfg[key] = _line_pixels(key, cfg[key])
         _save_config(self.root, cfg)
-        if changes and set(changes) <= {'fire_line_alpha', 'fire_line_width'}:
+        if changes and set(changes).issubset(PANEL_LINE_KEYS):
             # SpotLight reads the settings next tick. No map or visibility result has changed.
             self.panel.redraw()
             return
