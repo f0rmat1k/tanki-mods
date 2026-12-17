@@ -357,9 +357,11 @@ check(click(('reset',)) is True and g.cfg['enabled'] and g.cfg['alpha'] == 0.5
       'defaults button')
 check(click(('reset',), down=False) is True, 'release over the panel is taken too')
 check(g.cfg['best_point'] is True, 'the defaults turn the best point on')
-g.apply_settings({'best_point': False, 'spot_light': False, 'fire_count': False,
-                  'aim_compass': False})   # the checks below count
-# the pictures on screen
+check('aim_compass' not in saved() and 'aim_compass' not in g.cfg and
+      not any(a == ('toggle', 'aim_compass') for _, a in g.panel.hits),
+      'reset cannot restore the removed compass')
+# The checks below count the pictures on screen.
+g.apply_settings({'best_point': False, 'spot_light': False, 'fire_count': False})
 CURSOR.position = (-0.9, 0.9)
 STATE.time += 0.01
 check(game.handleKeyEvent(KeyEvent(256)) is False, 'a click beside the panel passes through')

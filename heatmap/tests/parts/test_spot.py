@@ -69,12 +69,14 @@ g.cfg['debug'] = True
 g.apply_settings({'spot_light': True, 'fire_count': True, 'enabled': False})
 for bad in ('not a number', None, {}, 'NaN', 'Infinity', 10 ** 400):
     with open(CONFIG, 'w') as f:
-        json.dump(dict(g.cfg, fire_line_alpha=bad), f)
+        json.dump(dict(g.cfg, fire_line_alpha=bad, aim_compass=True), f)
     repaired = hm._load_config(ROOT)
     assert repaired['fire_line_alpha'] == saved()['fire_line_alpha'] == hm.DEFAULTS['fire_line_alpha']
     assert hm.transparency({'fire_line_alpha': bad}, 'fire_line_alpha') == 35
 check(hm.render_panel(repaired, g.res, g.panel.font())[0],
       'invalid counter opacity in the file is repaired and the panel stays usable')
+check('aim_compass' not in repaired and 'aim_compass' not in saved(),
+      'loading an old profile removes even an enabled compass setting')
 
 
 def light():
@@ -237,7 +239,7 @@ def sprite_pixels(c):
     return image_rgba(open(os.path.join(CACHE, c.textureName.split('/')[-1]), 'rb').read())
 
 
-def has_line(c, start, end, alpha=166, width=6):
+def has_line(c, start, end, alpha=166, width=6, aimed=False):
     """Sample the actual PNG stretched to the GUI rectangle, no custom UVs or tint."""
     x, y = (c.position[0] + 1.) * 960, (1. - c.position[1]) * 540
     x0, y0 = start
@@ -246,35 +248,39 @@ def has_line(c, start, end, alpha=166, width=6):
     if abs(x + c.width * .5 - mx) > .01 or abs(y + c.height * .5 - my) > .01:
         return False
     tw, th, rgba = sprite_pixels(c)
+    expected = ((255, 55, 45) if aimed else (45, 255, 65)) + (alpha,)
 
-    def green(px, py):
+    def coloured(px, py):
         i = int(math.floor((px - x) * tw / c.width))
         j = int(math.floor((py - y) * th / c.height))
         if not (0 <= i < tw and 0 <= j < th):
             return False
         at = (j * tw + i) * 4
-        return tuple(bytearray(rgba[at:at+4])) == (45, 255, 65, alpha)
+        return tuple(bytearray(rgba[at:at+4])) == expected
 
     dx, dy = x1 - x0, y1 - y0
     r = width / math.hypot(dx, dy)
-    return (all(green(x0+dx*t, y0+dy*t) for t in (.01, .25, .5, .75, .99)) and
-            all(not green(mx+dy*r*s, my-dx*r*s) for s in (-1, 1)))
+    return (all(coloured(x0+dx*t, y0+dy*t) for t in (.01, .25, .5, .75, .99)) and
+            all(not coloured(mx+dy*r*s, my-dx*r*s) for s in (-1, 1)))
 
 
-def diagonal_pixels():
+def diagonal_pixels(aimed):
+    expected = (255, 55, 45, 166) if aimed else (45, 255, 65, 166)
     for slope in (-1, 1):
         for size in (3, 5, 16, 48, 96, 256):
-            w, h, rgba = image_rgba(hm.line_png(slope * size, 166)[0])
+            w, h, rgba = image_rgba(hm.line_png(slope * size, 166, aimed)[0])
             if w != h or w > hm.LINE_TILE:
                 return False
             for j in xrange(h):
                 i = j if slope > 0 else w-1-j
-                if ord(rgba[(j*w+i)*4+3]) != 166 or (j == 0 and ord(rgba[(w-1-i)*4+3])):
+                if (struct.unpack_from('4B', rgba, (j*w+i)*4) != expected or
+                        (j == 0 and ord(rgba[(w-1-i)*4+3]))):
                     return False
     return True
 
 
-check(diagonal_pixels(), 'both diagonals have coloured pixels on the line and transparent corners')
+check(diagonal_pixels(False) and diagonal_pixels(True),
+      'green and red diagonals have the requested opacity and transparent corners')
 check(lines() and g.spot.lines_on and arrow() is None, 'in the central area: lines without arrow')
 STATE.cam = look_at((0.0, 6.0, -12.0), (0.0, 1.5, 250.0))
 frames(5)
@@ -282,12 +288,66 @@ ls = lines()
 number = g.spot.count_comp
 center = ((1. + number.position[0])*960 + number.width*.5,
           (1. - number.position[1])*540 + number.height*.5)
-check(len(ls) == 1 and ls[0].width == 6 and has_line(ls[0], center, (960., 540.))
+check(len(ls) == 1 and ls[0].width == 6 and has_line(ls[0], center, (960., 540.), aimed=True)
       and ls[0].position[2] > number.position[2],
-      'the 6 px line starts behind the centre of the displayed number')
+      'the aiming enemy gets a red 6 px line from behind the centre of the number')
 previous_state = g.spot.line_state
 frames(5)
 check(g.spot.line_state is previous_state, 'the GUI is untouched while line endpoints stand still')
+red_texture = ls[0].textureName
+spotter.turret_yaw = math.radians(20.0)
+frames(1)
+check(lines() == ls and has_line(ls[0], center, (960., 540.)) and ls[0].textureName != red_texture,
+      'turning the turret away in place changes the same stationary line to green')
+spotter.turret_yaw = 0.0
+frames(1)
+check(lines() == ls and ls[0].textureName == red_texture and
+      has_line(ls[0], center, (960., 540.), aimed=True),
+      'turning back reuses the red texture on the next frame')
+spotter.typeDescriptor.type.tags = ('SPG',)
+frames(2)
+check(lines() == ls and has_line(ls[0], center, (960., 540.)),
+      'an SPG in the count keeps its green line even when pointed at the player')
+del spotter.typeDescriptor.type.tags
+model = spotter.appearance.compoundModel
+away = Matrix()
+away.translation = model.node('gun').translation
+nodes = {'Gun': model.node('gun'), 'gun': away}
+
+
+def gun_nodes(name):
+    return nodes[name] if name in ('Gun', 'gun') else model.node(name)
+
+
+try:
+    spotter.appearance.compoundModel = Obj(node=gun_nodes)
+    frames(2)
+    check(hm.gun_line(spotter)[1][2] < -.99 and has_line(ls[0], center, (960., 540.), aimed=True),
+          'the current Gun node wins over the legacy gun node pointing the other way')
+    del nodes['Gun']
+    frames(2)
+    check(hm.gun_line(spotter)[1][2] > .99 and has_line(ls[0], center, (960., 540.)),
+          'an absent Gun node falls back to the legacy gun node')
+    nodes['Gun'] = None
+    nodes['gun'] = model.node('gun')
+    frames(2)
+    check(has_line(ls[0], center, (960., 540.), aimed=True),
+          'a null Gun node also falls back to the legacy gun node')
+    nodes.clear()
+    frames(2)
+    check(hm.gun_line(spotter) is None and in_line() == 1 and lines() == ls
+          and has_line(ls[0], center, (960., 540.)) and not g.errors,
+          'neither node is available: the counted line stays visible and green')
+    nodes.update(Gun=None, gun=None)
+    check(hm.gun_line(spotter) is None, 'two null nodes never produce an identity transform')
+    spotter.appearance.compoundModel = None
+    frames(3)
+    check(in_line() == 1 and lines() == ls and has_line(ls[0], center, (960., 540.))
+          and not g.errors, 'an unavailable gun node keeps the counted target green')
+finally:
+    spotter.appearance.compoundModel = model
+frames(2)
+check(has_line(ls[0], center, (960., 540.), aimed=True), 'a recovered model can turn the line red')
 check(not list(hm.line_layout((960, 540), 960, 540, 1920, 1080, 3)) and
       next(hm.line_layout((960, 540), 960, 2080, 1920, 1080, 3))[3] == 540 and
       next(hm.line_layout((960, 540), 960, -2000, 1920, 1080, 3))[3] == 540,
@@ -300,7 +360,9 @@ check(len(tiles) > 1 and all(-256 <= s < 0 for x, y, w, h, s in tiles) and
       'thin ultrawide line uses bounded, collinear, overlapping diagonal sprites')
 g.apply_settings({'fire_line_width': 10})
 frames(5)
-check(lines() == ls and ls[0].width == 10, 'changing width updates the stationary line in place')
+check(lines() == ls and ls[0].width == 10 and has_line(ls[0], center, (960., 540.), width=10,
+                                                      aimed=True),
+      'changing width updates the stationary red line in place')
 g.apply_settings({'fire_line_width': 6})
 old_resolution = hm.GUI.screenResolution
 try:
@@ -323,12 +385,48 @@ check(in_line() == 2 and arrow() is None and len(ls) == 2 and
       all(any(has_line(c, center, ((px + 1) * 960, (1 - py) * 540)) for c in ls)
           for px, py in at) and ls[0].textureName != ls[1].textureName,
       'one green diagonal to each target, both from the counter, with 35% transparency')
+left, right = [((px + 1) * 960, (1 - py) * 540) for px, py in at]
+spotter.turret_yaw = math.atan2(30., 250.)
+frames(2)
+check(len(lines()) == 2 and any(has_line(c, center, left) for c in lines())
+      and any(has_line(c, center, right, aimed=True) for c in lines()) and in_line() == 2,
+      'only the right target aims at the player, only its diagonal is red')
+spotter.turret_yaw = 0.0
+other.turret_yaw = math.pi - math.atan2(30., 250.)
+frames(2)
+check(len(lines()) == 2 and any(has_line(c, center, left, aimed=True) for c in lines())
+      and any(has_line(c, center, right) for c in lines()),
+      'the two stationary lines swap colours independently of their screen position')
+WALL['x'] = 0.
+settle()
+check(in_line() == 1 and len(lines()) == 1 and has_line(lines()[0], center, right),
+      'an aiming enemy behind a wall adds no line outside the count')
+WALL['x'] = None
+other.turret_yaw = 0.0
 ENTITIES[behind.id] = behind
 settle()
 check(in_line() == 3 and arrow() is None and len(lines()) == 3 and
       any(has_line(c, center, (1920., center[1])) for c in lines())
       and all(set(bytearray(sprite_pixels(c)[2][1::4])) == {255} for c in lines()),
       'a third target behind the camera: lines stay green even when the digit turns red')
+rear = Vehicle(74, 2, (65., 0., -120.), 0.)
+rear.typeDescriptor.turret = Obj(circularVisionRadius=400.0)
+ENTITIES[rear.id] = rear
+rear.turret_yaw = -math.atan2(65., 120.)
+settle()
+check(in_line() == 4 and len(lines()) == 3 and
+      any(has_line(c, center, (1920., center[1]), aimed=True) for c in lines()),
+      'two enemies on the same rear side share one line with red taking priority')
+rear.turret_yaw = 0.
+behind.turret_yaw = -math.atan2(20., 150.)
+frames(2)
+check(len(lines()) == 3 and any(has_line(c, center, (1920., center[1]), aimed=True)
+                                for c in lines()), 'priority also works in reverse target order')
+behind.turret_yaw = 0.
+frames(2)
+check(len(lines()) == 3 and any(has_line(c, center, (1920., center[1])) for c in lines()),
+      'the shared rear line turns green when both guns turn away')
+del ENTITIES[rear.id]
 del ENTITIES[other.id], ENTITIES[behind.id]
 spotter.matrix.translation = (0.0, 0.0, 250.0)
 WALL['x'] = 5.0
@@ -342,8 +440,8 @@ ls = lines()
 px, py = hm.View().point((0., 1.5, 250.))
 ox, oy = center
 edge_y = oy + ((1. - py) * 540 - oy) * (1920. - ox) / ((1. + px) * 960 - ox)
-check(arrow() == 'right' and len(ls) == 1 and has_line(ls[0], (ox, oy), (1920., edge_y)),
-      'a target projected beyond the right edge: clip the same diagonal at the screen edge')
+check(arrow() == 'right' and len(ls) == 1 and has_line(ls[0], (ox, oy), (1920., edge_y), aimed=True),
+      'an aiming target beyond the right edge keeps its red diagonal up to the screen edge')
 g.apply_settings({'fire_area': 0})
 STATE.cam = look_at((0.0, 6.0, -12.0), (-20.0, 1.5, 22.0))      # on the screen, a little right
 frames(30)
@@ -351,7 +449,7 @@ at = hm.View().point((0.0, 1.5, 250.0))
 ex, ey = (at[0] + 1.0) / 2.0 * 1920, (1.0 - at[1]) / 2.0 * 1080
 ls = lines()
 check(arrow() == 'right' and -1.0 < at[0] < 1.0 and len(ls) == 1 and
-      has_line(ls[0], center, (ex, ey)), 'the arrow leaves the direct line in place')
+      has_line(ls[0], center, (ex, ey), aimed=True), 'the arrow leaves the direct line in place')
 check(g._frame() == 0.0, 'while the lines are on the screen the mod looks every frame')
 game.handleKeyEvent(PANEL_KEY)
 slider = next(a for r, a in g.panel.hits if a[:2] == ('slider', 'fire_line_alpha'))
@@ -364,13 +462,17 @@ check(not lines() and not g.spot.lines_on and in_line() == 1 and arrow() == 'rig
       'fully transparent lines: keep the counter and turn arrow')
 click(slider, at=0.01)
 frames(20)
-check(lines() == ls and has_line(ls[0], center, (ex, ey), 255),
-      'zero transparency: the same component returns fully opaque')
+check(lines() == ls and has_line(ls[0], center, (ex, ey), 255, aimed=True),
+      'zero transparency: the same component returns fully opaque and red')
 click(slider, at=0.75)
 frames(20)
-check(saved()['fire_line_alpha'] == 0.25 and has_line(ls[0], center, (ex, ey), 64)
+check(saved()['fire_line_alpha'] == 0.25 and has_line(ls[0], center, (ex, ey), 64, aimed=True)
       and g.cfg['alpha'] == 0.5,
       'slider sets and stores the line opacity independently of the 2D map')
+spotter.turret_yaw = math.radians(20.)
+frames(2)
+check(has_line(ls[0], center, (ex, ey), 64), 'the same opacity applies after turning green')
+spotter.turret_yaw = 0.
 game.handleKeyEvent(KeyEvent(1))
 g.apply_settings({'fire_area': 1600})
 STATE.cam = look_at((0.0, 6.0, -12.0), (0.0, 1.5, 22.0))
@@ -447,41 +549,24 @@ check(not [a for r, a in g.panel.hits if a == ('toggle', 'spot_light')],
       'the light is gone from the panel')
 check(click(('toggle', 'fire_count')) is True and g.cfg['fire_count'] is False
       and saved()['fire_count'] is False, 'the panel turns the count off')
-check(click(('toggle', 'aim_compass')) is True and g.cfg['aim_compass'] is True
-      and saved()['aim_compass'] is True, 'and the compass on')
+frames(30)
+check(light() == 2 and not lines() and not g.spot.lines_on and not g.spot.count_comp.visible,
+      'turning off the counter hides every line, including an aiming enemy')
+check(('toggle', 'aim_compass') not in [a for r, a in g.panel.hits] and
+      'aim_compass' not in hm.DEFAULTS and 'aim_compass' not in g.cfg and
+      'aim_compass' not in saved(), 'the former compass toggle and setting are gone')
 panel_png('panel_spot.png')
 check(click(('toggle', 'fire_count')) is True and g.cfg['fire_count'] is True, 'the count on')
 game.handleKeyEvent(KeyEvent(1))
 
-# ---- the compass: a red line to every enemy whose gun points at the player ----
+# ---- the count works alone, with no compass GUI or texture ----
 g.apply_settings({'spot_light': False})
 frames(30)
-comp_c = g.spot.compass_comp
-check(comp_c is not None and comp_c.visible and not g.spot.comp.visible,
-      'the compass in the place of the light, the light gone')
-check(g.spot.placed[6] == (0,), 'the enemy ahead aims at the player: a line straight up (%r)'
-      % (g.spot.placed[6],))
-nc = g.spot.count_comp
-check(abs((nc.position[0] + nc.width / 1920.0) - (comp_c.position[0] + comp_c.width / 1920.0))
-      < 0.01 and nc.position[1] - nc.height * 2.0 / 1080 > comp_c.position[1],
-      'the count stands over the compass')
-check(comp_c.textureName.endswith(hm.MAP_EXT[0]), 'the compass is a %s' % hm.MAP_EXT[0])
-save_png(os.path.join(CACHE, comp_c.textureName.split('/')[-1]), 'compass_ahead.png')
-check(hm.COMPASS_RGB in png_colours(os.path.join(CACHE, comp_c.textureName.split('/')[-1])),
-      'the line is red')
-spotter.turret_yaw = math.radians(20.0)       # its gun turned away
-frames(10)
-check(g.spot.placed[6] == (), 'its gun turned 20 degrees off: no line')
-spotter.turret_yaw = 0.0
-STATE.cam = look_at((0.0, 6.0, -12.0), (-200.0, 1.5, 22.0))     # the camera turned left
-frames(10)
-check(len(g.spot.placed[6]) == 1 and g.spot.placed[6][0] > 10,
-      'the camera turned left: the line points right (%r steps)' % (g.spot.placed[6],))
-save_png(os.path.join(CACHE, g.spot.compass_comp.textureName.split('/')[-1]), 'compass_right.png')
-STATE.cam = look_at((0.0, 6.0, -12.0), (0.0, 1.5, 22.0))
-frames(10)
-check(len([f for f in os.listdir(CACHE) if f.startswith('hm_compass_')]) <= 3,
-      'the old compass pictures are removed')
+check(in_line() == 1 and not g.spot.comp.visible and len(lines()) == 1
+      and not hasattr(g.spot, 'compass_comp') and not hasattr(g.spot, '_aims')
+      and not any('hm_compass' in c.textureName for c in ROOTS)
+      and not any(f.startswith('hm_compass') for f in os.listdir(CACHE)),
+      'the counter has no compass component, bearing scan or compass textures')
 check(hm.aims_at((0.0, 2.0, 248.0), (0.0, 0.0, -1.0), (2.5, 1.2, 0.0))
       and not hm.aims_at((0.0, 2.0, 248.0), (0.0, 0.0, -1.0), (8.0, 1.2, 0.0))
       and not hm.aims_at((0.0, 2.0, 248.0), (0.0, 0.0, 1.0), (0.0, 1.2, 0.0)),
@@ -502,16 +587,15 @@ finally:
     del GuiSimple.mapping
     del GuiSimple.colour
 check(previous_lines and lines() and not g.spot.line_failed and g.spot.lines_on
-      and not g.errors and in_line() == 1 and g.spot.compass_comp.visible,
-      'green lines need neither UV mapping nor tint from the game GUI')
+      and not g.errors and in_line() == 1 and not g.spot.comp.visible,
+      'counter lines need neither UV mapping nor tint from the game GUI')
 del ENTITIES[spotter.id]
 frames(10)
-check(g.spot.compass_comp.visible and g.spot.placed[6] == (),
-      'no enemy in sight: the compass without lines')
+check(in_line() == 0 and not lines() and not g.spot.lines_on,
+      'no enemy in sight: zero and no stale lines')
 STATE.player.isVehicleAlive = False
 frames(40)        # with nothing to show the mod looks every 0.3 s
-check(not g.spot.compass_comp.visible and not g.spot.count_comp.visible,
-      'the player dies: no compass, no count')
+check(not lines() and not g.spot.count_comp.visible, 'the player dies: no lines or count')
 STATE.player.isVehicleAlive = True
 ENTITIES[spotter.id] = spotter
 

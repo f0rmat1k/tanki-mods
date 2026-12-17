@@ -108,7 +108,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.29.0'
+__version__ = '1.30.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -161,8 +161,6 @@ DEFAULTS = {
                               # front, by the loaded shell, beside the crosshair (OwnFront)
     'own_front_sec': 30.0,    # ... for this long from the start of the battle, and until the
                               # player fires, whichever first
-    'aim_compass': True,      # under the count: a compass with a red line to every enemy
-                              # whose gun points at you now (the top: where the camera looks)
     'fire_count': True,       # over it (or its place): how many enemies your gun has a clear
                               # line to, green for 1-2, red for 3 and more
     'fire_line_alpha': 0.65,  # opacity of the lines only; 0 keeps the count and arrow
@@ -177,7 +175,7 @@ DEFAULTS = {
     'spot_light_y': 150,      # ... and up from its bottom, on a screen 1080 lines high
     '_camo': {},              # concealment of your vehicles from the hangar: measured, not set
     'async_maps': True,       # let BigWorld preload the texture before GUI.Simple binds it
-    'maps_dds': False,        # the maps and the compass as uncompressed DDS, not PNG: the
+    'maps_dds': False,        # the maps as uncompressed DDS, not PNG: the
                               # antivirus does not hold up every new picture (some 2 ms each).
                               # Off since 1.18.0: the game crashed loading the hangar after the
                               # first battle with it on (1.17.0), and the engine took as long
@@ -196,7 +194,7 @@ GRID_ASPECT = 0.75            # grid_h over grid_w
 OLD_QUALITY = {'low': 15, 'medium': 30, 'high': 50, 'ultra': 60, 'max': 75}
 # settings of earlier versions that are gone
 GONE_KEYS = ('smooth', 'refresh_period', 'balance', 'resolution', 'speed', 'spot_light',
-             'native', 'dds_maps', 'projection_boost')  # dds_maps: on by default in 1.15-1.17, now maps_dds, off
+             'aim_compass', 'native', 'dds_maps', 'projection_boost')  # dds_maps: on by default in 1.15-1.17, now maps_dds, off
 TUNING_KEYS = ('grid_w', 'grid_h', 'min_cell_px', 'slice_ms', 'updates_per_sec')
 # (lowest, highest) a setting may be, whatever the file says
 TUNING_LIMITS = ((4, 512), (4, 512), (1.0, 64.0), (0.05, 50.0), (1.0, 30.0))
@@ -602,7 +600,7 @@ def png_rgba(w, h, rows):
 
 
 PNG_ROWS = 16             # rows of a picture encoded between two looks at the clock
-# the pictures that change all the time (the maps, the compass): '.dds' or '.png' (maps_dds)
+# the frequently updated maps: '.dds' or '.png' (maps_dds)
 MAP_EXT = ['.png']
 DDS_HEADER = '<4s7I44x8I5I'
 
@@ -1692,7 +1690,7 @@ LEGEND = (('pen', u'пробитие'), ('marginal', u'на грани'), ('no_p
 # what "defaults" in the panel puts back
 PANEL_DEFAULTS = ('enabled', 'quality', 'render_mode') + TUNING_KEYS + ('alpha', 'hide_covered',
                   'best_point', 'show_allies', 'show_all_visible', 'xray', 'threat_marks',
-                  'clip_marks', 'aim_compass', 'fire_count', 'fire_line_alpha',
+                  'clip_marks', 'fire_count', 'fire_line_alpha',
                   'fire_line_width', 'own_front')
 TRANSPARENCY_STEP = 5     # percent
 
@@ -1815,7 +1813,7 @@ def render_panel(cfg, res, font, measured=None):
     W, PAD, ROW = PANEL_W, P_PAD, P_ROW
     th = font.height if font is not None else 14
     width = font.width if font is not None else (lambda text: 0)
-    h = P_HEADER + 8 + ROW * 17 + P_HINT_ROW + P_FOOTER
+    h = P_HEADER + 8 + ROW * 16 + P_HINT_ROW + P_FOOTER
     c = Canvas(W, h, P_BG)
     hits = []
 
@@ -1940,8 +1938,6 @@ def render_panel(cfg, res, font, measured=None):
     toggle(y, 'threat_marks', u'«!» над врагами, что пробьют меня')
     y += ROW
     toggle(y, 'clip_marks', u'Сколько осталось в барабане у врагов')
-    y += ROW
-    toggle(y, 'aim_compass', u'Компас: кто в меня целится')
     y += ROW
     toggle(y, 'fire_count', u'Счётчик врагов на линии огня')
     y += ROW
@@ -3829,27 +3825,29 @@ def count_rgb(count):
 
 ARROW_GAP = 16            # pixels between the count and the arrow beside it
 LINE_RGB = (45, 255, 65)
+LINE_AIM_RGB = (255, 55, 45)
 LINE_TILE = 256           # cap both PNG generation and texture uploads on the render thread
 COUNT_TICK = 0.05         # seconds between looks at most while the count is on: its arrow
                           # follows the camera
 
 
-def line_png(stroke, alpha):
+def line_png(stroke, alpha, aimed=False):
     """A regular RGBA sprite. The client can ignore both custom UVs and GUI tint."""
-    green = struct.pack('4B', *(LINE_RGB + (alpha,)))
+    rgb = LINE_AIM_RGB if aimed else LINE_RGB
+    ink = struct.pack('4B', *(rgb + (alpha,)))
     if not stroke:
-        return png_rgba(4, 4, [green * 4] * 4), 4, 4
+        return png_rgba(4, 4, [ink * 4] * 4), 4, 4
     # 3 coloured texels per row. Supersample small sprites to keep steep
     # diagonals smooth when one dimension is stretched across the screen.
     scale = (160 // abs(stroke)) | 1   # odd so the centre texel has equal margins
     size = abs(stroke) * scale
     radius = (3 * scale) // 2
-    blank = green[:3] + b'\x00'
+    blank = ink[:3] + b'\x00'
     rows = []
     for y in xrange(size):
         x = y if stroke > 0 else size - 1 - y
         left, right = max(0, x - radius), min(size, x + radius + 1)
-        rows.append(blank * left + green * (right - left) + blank * (size - right))
+        rows.append(blank * left + ink * (right - left) + blank * (size - right))
     return png_rgba(size, size, rows), size, size
 
 
@@ -3911,11 +3909,8 @@ def arrow_png(h, rgb, side):
     return c.png(), w, h
 
 
-COMPASS_SIZE = 150        # pixels across the compass on a screen 1080 lines high
-COMPASS_STEP = math.radians(4.0)   # directions on it are rounded to this
 AIM_TOLERANCE = math.radians(0.6)  # the gun angles come packed (yaw 10 bits, pitch 6): slack
 AIM_REACH = 3.0           # meters from the middle of the player's vehicle a gun line may pass
-COMPASS_RGB = (235, 50, 40)
 
 
 def aims_at(origin, direction, target, reach=AIM_REACH):
@@ -3934,7 +3929,19 @@ def aims_at(origin, direction, target, reach=AIM_REACH):
 def gun_line(vehicle):
     """(origin, unit direction) of a vehicle's gun as its model shows it (the angles the server
     sends of a spotted vehicle, Vehicle.gunAnglesPacked), None if not known."""
-    m = Math.Matrix(vehicle.appearance.compoundModel.node('gun'))
+    model = vehicle.appearance.compoundModel
+    # The animated node of a live model is 'Gun'. Some models expose only
+    # the part named 'gun'. Never turn a missing node into an identity matrix.
+    for name in ('Gun', 'gun'):
+        try:
+            node = model.node(name)
+            if node is not None:
+                m = Math.Matrix(node)
+                break
+        except Exception:
+            continue
+    else:
+        return None
     d = m.applyToAxis(2)
     n = math.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
     if n < 1e-6:
@@ -3949,41 +3956,6 @@ def bearing(view, point):
     rx, rz = view.right[0], view.right[2]
     vx, vz = point[0] - view.pos[0], point[2] - view.pos[2]
     return math.atan2(vx * rx + vz * rz, vx * fx + vz * fz)
-
-
-def compass_png(size, bearings):
-    """The compass: a dark disc with a ring, a tick at the top (where the camera looks) and a red
-    line from the middle toward each bearing (radians, + clockwise); (png, w, h)."""
-    c = Canvas(size, size, (0, 0, 0, 0))
-    r = size / 2.0
-    ring = max(2, int(round(size / 50.0)))
-    for y in xrange(size):
-        dy = y + 0.5 - r
-        outer = r * r - dy * dy
-        if outer <= 0.0:
-            continue
-        half = math.sqrt(outer)
-        c.rect(int(round(r - half)), y, int(round(r + half)), y + 1, (16, 16, 16, 150))
-        inner = (r - ring) ** 2 - dy * dy
-        if inner > 0.0:
-            ih = math.sqrt(inner)
-            c.rect(int(round(r - half)), y, int(round(r - ih)), y + 1, (160, 160, 160, 235))
-            c.rect(int(round(r + ih)), y, int(round(r + half)), y + 1, (160, 160, 160, 235))
-        else:
-            c.rect(int(round(r - half)), y, int(round(r + half)), y + 1, (160, 160, 160, 235))
-    tick = max(2, int(round(size / 40.0)))
-    c.rect(int(r) - tick, 0, int(r) + tick, int(size * 0.12), (230, 230, 230, 255))
-    dot = max(2, int(round(size / 30.0)))
-    c.rect(int(r) - dot, int(r) - dot, int(r) + dot, int(r) + dot, (230, 230, 230, 255))
-    width = max(2, int(round(size / 28.0)))
-    for b in bearings:
-        sx, sy = math.sin(b), -math.cos(b)
-        steps = int(r)
-        for s in xrange(int(r * 0.22), int(r * 0.92)):
-            x, y = r + sx * s, r + sy * s
-            c.rect(int(x) - width // 2, int(y) - width // 2, int(x) + (width + 1) // 2,
-                   int(y) + (width + 1) // 2, COMPASS_RGB + (255,))
-    return c.map_image(), size, size
 
 
 def turn_side(view, points, half):
@@ -4231,13 +4203,11 @@ class SpotLight(object):
         self.placed = None        # (lit, count, screen, place) the pictures were put for
         self.count_comp = None    # the number of enemies in the line of fire, over the light
         self.arrow_comp = None    # beside it: the side the nearest of them is to turn to
-        self.compass_comp = None  # under it: who aims at the player
-        self.compass_files = []   # its pictures written, the newest last
         self.line_comps = []      # lines to the enemies, kept for reuse
         self.line_state = None    # avoid touching the GUI for unmoved lines
         self.line_failed = False  # unsupported GUI: skip the lines until next battle
         self.count_center = None  # centre of the number in screen pixels
-        self.line_tex = {}        # (signed diagonal size, opacity) -> (texture, w, h)
+        self.line_tex = {}        # (signed diagonal size, opacity, aimed) -> (texture, w, h)
         self.lines_on = False     # lines on the screen now: they are moved every frame
         self.arrow_tex = {}       # (side, colour) -> (texture, w, h)
         self.count_tex = {}       # how many -> (texture, w, h)
@@ -4275,7 +4245,7 @@ class SpotLight(object):
     def clear(self):
         """Nothing shown, nothing known (the textures stay)."""
         self.found.clear()
-        for c in [self.comp, self.count_comp, self.arrow_comp, self.compass_comp] + self.line_comps:
+        for c in [self.comp, self.count_comp, self.arrow_comp] + self.line_comps:
             if c is not None:
                 c.visible = False
         self.lines_on = False
@@ -4286,18 +4256,17 @@ class SpotLight(object):
 
     def destroy(self):
         """The end of a battle: the folder with the pictures is emptied."""
-        for c in [self.comp, self.count_comp, self.arrow_comp, self.compass_comp] + self.line_comps:
+        for c in [self.comp, self.count_comp, self.arrow_comp] + self.line_comps:
             if c is not None:
                 try:
                     GUI.delRoot(c)
                 except Exception:
                     pass
-        self.comp = self.count_comp = self.arrow_comp = self.compass_comp = None
+        self.comp = self.count_comp = self.arrow_comp = None
         self.line_comps = []
         self.lines_on = False
         self.line_state = None
         self.line_failed = False
-        self.compass_files = []
         self.arrow_tex.clear()
         self.line_tex.clear()
         self.found.clear()
@@ -4350,11 +4319,8 @@ class SpotLight(object):
             out.append((p.x, p.y, p.z))
         return out
 
-    def frame(self, player, now, enemies, budget=SPOT_SLICE, light=True, count=True,
-              compass=False):
-        """Look at the enemies (ThreatMarks._enemies) for `budget` seconds and show the light
-        (if `light`), the count over it (if `count`) and the compass (if `compass`): it takes
-        the light's place, the count over it."""
+    def frame(self, player, now, enemies, budget=SPOT_SLICE, light=True, count=True):
+        """Refresh the count and light on their budget. Update visible lines every frame."""
         if light:
             self.prepare(player)      # turned on during a battle: the map is read now
         if (light, count) != self.mode:
@@ -4374,28 +4340,42 @@ class SpotLight(object):
             # fire_area controls the turn arrow only. Lines also follow nearby targets.
             sw, sh = GUI.screenResolution()[:2]
             half = self._setting('fire_area', 0.0, 100000.0) * 0.5 * sh / 1080.0 / (sw * 0.5)
+            view = View()
             points = []
-            for eid in hits:
+            alpha = int(round(255 * opacity(self.owner.cfg, 'fire_line_alpha')))
+            draw = alpha and not self.line_failed
+            player_point = None
+            if draw and me is not None:
                 try:
-                    p = enemies[eid].position
-                    points.append((p.x, p.y + 1.5, p.z))
+                    p = me.position
+                    player_point = (p.x, p.y + 1.2, p.z)
+                except Exception:
+                    pass
+            rear = {}
+            for eid in hits:
+                enemy = enemies[eid]
+                try:
+                    p = enemy.position
+                    point = (p.x, p.y + 1.5, p.z)
                 except Exception:
                     continue
+                points.append(point)
+                if not draw:
+                    continue
+                # A stationary enemy can turn its turret between visibility checks.
+                aimed = player_point is not None and self._aimed_at_player(enemy, player_point)
+                at = view.point(point)
+                if at is None:
+                    # Keep one rear line per side. Red wins even if a green one comes last.
+                    edge = 1.0 if bearing(view, point) >= 0.0 else -1.0
+                    rear[edge] = aimed or rear.get(edge, False)
+                else:
+                    targets.append((at[0], at[1], aimed))
+            for edge, aimed in rear.iteritems():
+                targets.append((edge, None, aimed))
             if points:
-                view = View()
                 side = turn_side(view, points, half)
-                alpha = int(round(255 * opacity(self.owner.cfg, 'fire_line_alpha')))
-                if alpha and not self.line_failed:
-                    for point in points:
-                        at = view.point(point)
-                        if at is None:
-                            # Behind the camera: one horizontal line per side.
-                            at = (1.0 if bearing(view, point) >= 0.0 else -1.0, None)
-                            if at in targets:
-                                continue
-                        targets.append(at)
-        aims = self._aims(me, enemies) if compass and me is not None else ()
-        self._show(max(levels) if levels else None, len(hits), light, count, side, compass, aims)
+        self._show(max(levels) if levels else None, len(hits), light, count, side)
         if targets or self.line_state is not None:
             try:
                 self._show_lines(targets, alpha)
@@ -4413,7 +4393,7 @@ class SpotLight(object):
                 self.line_comps = []
 
     def _show_lines(self, targets, alpha):
-        """Green lines from the centre of the number, underneath the digits."""
+        """Draw each line under the digits, red only while that enemy is aiming at us."""
         state = None
         used = 0
         if targets:
@@ -4423,11 +4403,11 @@ class SpotLight(object):
             state = (targets, alpha, lw, origin, sw, sh)
             if self.line_state == state:
                 return
-            for px, py in targets:
+            for px, py, aimed in targets:
                 x = (px + 1.0) * 0.5 * sw
                 y = origin[1] if py is None else (1.0 - py) * 0.5 * sh
                 for left, top, w, h, stroke in line_layout(origin, x, y, sw, sh, lw):
-                    tex = self._line_texture(stroke, alpha)
+                    tex = self._line_texture(stroke, alpha, aimed)
                     if used == len(self.line_comps):
                         c = ThreatMarks._new_comp(tex)
                         self.line_comps.append(c)
@@ -4448,29 +4428,16 @@ class SpotLight(object):
         self.lines_on = bool(used)
 
     @staticmethod
-    def _aims(me, enemies):
-        """The bearings (rounded to COMPASS_STEP, sorted) of the enemies whose guns point at the
-        player now; artillery left out: its gun points up, not at whom it shoots."""
+    def _aimed_at_player(enemy, player_point):
+        """Use model direction only for a counted vehicle with a known direct aim."""
         try:
-            p = me.position
-            target = (p.x, p.y + 1.2, p.z)
+            if 'SPG' in getattr(enemy.typeDescriptor.type, 'tags', ()):
+                return False
+            line = gun_line(enemy)
+            return line is not None and aims_at(line[0], line[1], player_point)
         except Exception:
-            return ()
-        view = None
-        out = set()
-        for enemy in enemies.values():
-            try:
-                if 'SPG' in getattr(enemy.typeDescriptor.type, 'tags', ()):
-                    continue
-                line = gun_line(enemy)
-                if line is None or not aims_at(line[0], line[1], target):
-                    continue
-                if view is None:
-                    view = View()
-                out.add(int(round(bearing(view, line[0]) / COMPASS_STEP)))
-            except Exception:
-                continue
-        return tuple(sorted(out))
+            # The model can disappear before the visibility cache expires.
+            return False
 
     def _work(self, player, me, enemies, now, budget, light=True, count=True):
         deadline = time.clock() + budget
@@ -4583,15 +4550,11 @@ class SpotLight(object):
             got = store[key] = (tex, w, h)
         return got
 
-    def _show(self, lit, count=0, light=True, count_on=True, side=None, compass=False,
-              aims=()):
-        """The light with level `lit` on (None: all off), where the settings put it, and over it
-        `count`: the enemies in the line of fire; each only if it is on (light, count_on), the
-        count over the light's place either way; beside it an arrow to `side` if that is set.
-        With `compass` the compass (aims: bearings in COMPASS_STEPs) takes the light's place."""
+    def _show(self, lit, count=0, light=True, count_on=True, side=None):
+        """Keep the count in the same position whether the light is visible or not."""
         owner = self.owner
         sw, sh = GUI.screenResolution()[:2]
-        place = (lit, count, light, count_on, side, compass, aims, sw, sh,
+        place = (lit, count, light, count_on, side, sw, sh,
                  owner.cfg.get('spot_light_x'), owner.cfg.get('spot_light_y'))
         if place == self.placed:
             return        # as it is on the screen already: no calls into the engine
@@ -4599,14 +4562,10 @@ class SpotLight(object):
         w, h = light_size(max(8, int(round(LIGHT_LAMP * k))))
         x = sw * 0.5 + self._setting('spot_light_x', -5000.0, 5000.0) * k - w * 0.5
         bottom = sh - self._setting('spot_light_y', 0.0, 5000.0) * k
-        if light and not compass:
+        if light:
             self._show_light(lit, x, bottom, sw, sh)
         elif self.comp is not None:
             self.comp.visible = False
-        if compass:
-            h = self._show_compass(aims, x + w * 0.5, bottom, sw, sh, k)
-        elif self.compass_comp is not None:
-            self.compass_comp.visible = False
         if count_on:
             self._show_count(count, x + w * 0.5, bottom - h - COUNT_GAP * k, sw, sh, k, side)
         else:
@@ -4614,39 +4573,6 @@ class SpotLight(object):
                 if c is not None:
                     c.visible = False
         self.placed = place
-
-    def _show_compass(self, aims, middle, bottom, sw, sh, k):
-        """The compass, its middle at pixel column `middle`, its bottom at pixel row `bottom`;
-        its height in pixels."""
-        owner = self.owner
-        size = max(16, int(round(COMPASS_SIZE * k)))
-        png, w, h = compass_png(size, [a * COMPASS_STEP for a in aims])
-        name = 'hm_compass_%d_%d%s' % (os.getpid(), len(self.compass_files) and
-                                       int(self.compass_files[-1].split('_')[-1][:-4]) + 1,
-                                       MAP_EXT[0])
-        with open(os.path.join(owner.cache_dir, name), 'wb') as f:
-            f.write(png)
-        self.compass_files.append(name)
-        while len(self.compass_files) > 3:       # the one before may still be loading
-            try:
-                os.remove(os.path.join(owner.cache_dir, self.compass_files.pop(0)))
-            except OSError:
-                pass
-        tex = '%s/%s' % (owner.cache_vfs, name)
-        try:
-            ResMgr.purge(tex)
-        except Exception:
-            pass
-        c = self.compass_comp
-        if c is None:
-            c = self.compass_comp = ThreatMarks._new_comp(tex)
-        else:
-            c.textureName = tex
-        c.width, c.height = w, h
-        c.position = ((middle - w * 0.5) / sw * 2.0 - 1.0, 1.0 - (bottom - h) / sh * 2.0,
-                      LIGHT_Z)
-        c.visible = True
-        return h
 
     def _show_light(self, lit, x, bottom, sw, sh):
         """The light's picture, its left at pixel x and its bottom at pixel row `bottom`."""
@@ -4674,13 +4600,13 @@ class SpotLight(object):
         c.position = (x / sw * 2.0 - 1.0, 1.0 - (bottom - h) / sh * 2.0, LIGHT_Z)
         c.visible = True
 
-    def _line_texture(self, stroke=0, alpha=None):
+    def _line_texture(self, stroke=0, alpha=None, aimed=False):
         if alpha is None:
             alpha = int(round(255 * opacity(self.owner.cfg, 'fire_line_alpha')))
-        key = (stroke, alpha)
+        key = (stroke, alpha, aimed)
         if key not in self.line_tex:
-            name = 'hm_line_%d_%d_%d.png' % (os.getpid(), stroke, alpha)
-            self._picture(self.line_tex, key, name, lambda: line_png(stroke, alpha))
+            name = 'hm_line_%d_%d_%d_%d.png' % (os.getpid(), stroke, alpha, aimed)
+            self._picture(self.line_tex, key, name, lambda: line_png(stroke, alpha, aimed))
         return self.line_tex[key][0]
 
     def _number_texture(self, count, k):
@@ -4898,6 +4824,7 @@ class Heatmap(object):
             k = GUI.screenResolution()[1] / 1080.0
             if self.cfg['fire_line_alpha']:
                 yield self.spot._line_texture()
+                yield self.spot._line_texture(aimed=True)
             for count in (1, 2, 3, 4, 5):
                 tex, _, h = self.spot._number_texture(count, k)
                 yield tex
@@ -4918,8 +4845,9 @@ class Heatmap(object):
         if self.cfg['fire_count'] and self.cfg['fire_line_alpha']:
             for size in (32, 48, 64, 80, 16, 24, 96, 112, 128, 40, 56, 20, 28,
                          12, 14, 10, 8, 7, 6, 5, 4, 3, 160, 192, 224, 256):
-                yield self.spot._line_texture(size)
-                yield self.spot._line_texture(-size)
+                for aimed in (False, True):
+                    yield self.spot._line_texture(size, aimed=aimed)
+                    yield self.spot._line_texture(-size, aimed=aimed)
 
     def _warm_icon(self):
         try:
@@ -6258,8 +6186,8 @@ class Heatmap(object):
         threats, clips = self._marks_on(player)
         if not (threats or clips):
             self.threats.clear()
-        light, count, compass = self._spot_on(player)
-        spot = light or count or compass
+        light, count = self._spot_on(player)
+        spot = light or count
         if not spot:
             self.spot.clear()
         enemies = ThreatMarks._enemies(player) if threats or clips or spot else None
@@ -6278,11 +6206,10 @@ class Heatmap(object):
                     threats, clips, enemies)
             if spot:
                 self.spot.frame(player, BigWorld.time(), enemies,
-                                self._left(frame_end, SPOT_FLOOR, SPOT_SLICE), light, count,
-                                compass)
+                                self._left(frame_end, SPOT_FLOOR, SPOT_SLICE), light, count)
             if active or front_active or (spot and self.spot.lines_on):
                 return 0.0
-            return COUNT_TICK if count or compass else OFF_PERIOD
+            return COUNT_TICK if count else OFF_PERIOD
         now = BigWorld.time()
         if self.last_frame is not None and 0.0 < now - self.last_frame < 0.25:
             dt = now - self.last_frame
@@ -6435,7 +6362,7 @@ class Heatmap(object):
         # the light: would a shot now get the player spotted
         if spot:
             self.spot.frame(player, now, enemies, self._left(frame_end, SPOT_FLOOR, SPOT_SLICE),
-                            light, count, compass)
+                            light, count)
         if self._warmup is not None:
             if enemies or target is not None or self.front.stopped or now - self.battle_start > 15.0:
                 self._warmup = None
@@ -6449,7 +6376,7 @@ class Heatmap(object):
         if target is not None or front_active or sec_active or xray_active or threat_active or (
                 spot and self.spot.lines_on):
             return 0.0
-        return COUNT_TICK if count or compass else IDLE_PERIOD
+        return COUNT_TICK if count else IDLE_PERIOD
 
     def _marks_on(self, player):
         """(threat marks, clip numbers): whether each is drawn: on in the settings, the
@@ -6468,15 +6395,14 @@ class Heatmap(object):
         """(the spot light, the count of the enemies in the line of fire): whether each is
         shown: on in the settings, the player alive in battle and the interface shown."""
         light, count = bool(self.cfg.get('spot_light')), bool(self.cfg.get('fire_count'))
-        compass = bool(self.cfg.get('aim_compass'))
-        if not (light or count or compass) or not self.cache_ready:
-            return False, False, False
+        if not (light or count) or not self.cache_ready:
+            return False, False
         if not isinstance(player, PlayerAvatar) or not getattr(player, 'isVehicleAlive', False):
-            return False, False, False
+            return False, False
         handler = getattr(player, 'inputHandler', None)
         if handler is None or not getattr(handler, 'isGuiVisible', True):
-            return False, False, False
-        return light, count, compass
+            return False, False
+        return light, count
 
     def store_camo(self, vehicle):
         """In the hangar: the concealment of the vehicle shown, with its crew, equipment and
