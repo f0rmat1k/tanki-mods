@@ -36,6 +36,11 @@ frames(300)
 check(comp.visible and g.target is enemy, 'map held on the target while the panel is open')
 del PUBLISHED[:]
 old_sig = g.pic_sig
+check(g.cfg['fire_number'] is False and saved()['fire_number'] is False,
+      'existing settings default to no number')
+check(click(('toggle', 'fire_number')) and saved()['fire_number'] is True
+      and not g.cfg['fire_count'] and g.pic_sig == old_sig and g.target is enemy,
+      'the number checkbox has its own hit area and leaves the map alone')
 check(g.cfg['fire_line_aim'] is True and saved()['fire_line_aim'] is True,
       'older settings keep red lines enabled by default')
 check(click(('toggle', 'fire_line_aim')) and saved()['fire_line_aim'] is False
@@ -390,6 +395,7 @@ check(click(('toggle', 'enabled')) is True and not g.cfg['enabled'] and not comp
       'off from the panel hides the map')
 panel_png('panel_off.png')
 check(click(('reset',)) is True and g.cfg['enabled'] and g.cfg['alpha'] == 0.5
+      and saved()['fire_count'] is True and saved()['fire_number'] is False
       and saved()['fire_line_aim'] is True
       and g.cfg['fire_line_alpha'] == hm.DEFAULTS['fire_line_alpha']
       and saved()['fire_line_width'] == g.cfg['fire_line_width'] == 6
@@ -437,6 +443,8 @@ check(click(('step', 'alpha', -5)) is True and g.cfg['alpha'] == 0.55 and saved(
       'transparency - in the hangar')
 check(click(width_slider, at=0.73) and saved()['fire_line_width'] == 9,
       'the width slider in the hangar stores a whole number of pixels')
+check(click(('toggle', 'fire_number')) and saved()['fire_number'] is True,
+      'the digit can be enabled in the hangar')
 check(click(('toggle', 'fire_line_aim')) and saved()['fire_line_aim'] is False,
       'red lines can be disabled from the hangar')
 check(click(('toggle', 'fire_line_clear')) and saved()['fire_line_clear'] is True and
@@ -451,6 +459,7 @@ panel_png('panel_hangar.png')
 STATE.player = avatar
 EVENTS.onAvatarReady()
 check(not g.panel.visible and g.res[6] == 4 and g.cfg['alpha'] == 0.55
+      and g.cfg['fire_number'] is True
       and g.cfg['fire_line_width'] == 9 and g.cfg['fire_line_aim'] is False
       and g.cfg['fire_line_clear'] is True and g.cfg['fire_line_radius'] == 240,
       'hangar settings are used in the next battle')

@@ -21,9 +21,17 @@ for k in xrange(370):
 warm = [c.textureName for c in g._icons]
 check(warm and max(bursts) == 1 and not any(c in ROOTS for c in g._icons),
       'warmup is spread across quiet ticks and leaves no visible icons')
-check(g.spot._number_texture(1, 1.)[0] in warm and g.spot._line_texture() in warm
-      and g.spot._line_texture(aimed=True) in warm and g.threats._texture('gold') in warm,
-      'the first count, both line colours and the threat marker are resident before spotting')
+check(not g.spot.count_tex and g.spot.count_comp is None
+      and not any(name.startswith('hm_count_') for name in os.listdir(CACHE)),
+      'default warmup and zero enemies allocate no counter digit or texture')
+check(g.spot._line_texture() in warm and g.spot._line_texture(aimed=True) in warm
+      and g.threats._texture('gold') in warm and len(g.spot.arrow_tex) == 4,
+      'arrows, both line colours and the threat marker are resident before spotting')
+g.apply_settings({'fire_number': True})
+number_warm = set(g._icon_textures())
+check(all(g.spot._number_texture(n, 1.)[0] in number_warm for n in range(1, 6)),
+      'the optional numbers can still be warmed when enabled')
+g.apply_settings({'fire_number': False})
 g.apply_settings({'fire_line_aim': False})
 green_only = set(g._icon_textures())
 check(g.spot._line_texture() in green_only and g.spot._line_texture(32) in green_only

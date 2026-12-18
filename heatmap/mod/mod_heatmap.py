@@ -108,7 +108,7 @@ try:
 except Exception:
     computeDistanceFactor = None
 
-__version__ = '1.31.0'
+__version__ = '1.32.0'
 
 MOD_ID = 'heatmap'
 CONFIG_PATH = os.path.join('mods', 'configs', MOD_ID, MOD_ID + '.json')
@@ -161,8 +161,8 @@ DEFAULTS = {
                               # front, by the loaded shell, beside the crosshair (OwnFront)
     'own_front_sec': 30.0,    # ... for this long from the start of the battle, and until the
                               # player fires, whichever first
-    'fire_count': True,       # over it (or its place): how many enemies your gun has a clear
-                              # line to, green for 1-2, red for 3 and more
+    'fire_count': True,       # lines to reachable enemies and the off-screen arrow
+    'fire_number': False,     # optional number at the common origin of those lines
     'fire_line_aim': True,    # red lines to counted enemies aiming at us
     'fire_line_alpha': 0.65,  # opacity of the lines only; 0 keeps the count and arrow
     'fire_line_width': 6,     # pixels at 1080p, scaled with the screen height
@@ -1698,7 +1698,7 @@ P_BUTTON = (59, 63, 69, 255)
 LEGEND = (('pen', u'пробитие'), ('marginal', u'на грани'), ('no_pen', u'нет'),
           ('ricochet', u'рикошет'), ('no_damage', u'без урона'))
 # what "defaults" in the panel puts back
-PANEL_LINE_KEYS = ('fire_line_aim', 'fire_line_alpha', 'fire_line_width',
+PANEL_LINE_KEYS = ('fire_number', 'fire_line_aim', 'fire_line_alpha', 'fire_line_width',
                    'fire_line_clear', 'fire_line_radius')
 PANEL_DEFAULTS = ('enabled', 'quality', 'render_mode') + TUNING_KEYS + ('alpha', 'hide_covered',
                   'best_point', 'show_allies', 'show_all_visible', 'xray', 'threat_marks',
@@ -1831,14 +1831,14 @@ def render_panel(cfg, res, font, measured=None):
     def mid(y0, y1):
         return y0 + (y1 - y0 - th) // 2
 
-    def toggle(y, key, label):
+    def toggle(y, key, label, left=0, right=W):
         on = bool(cfg[key])
-        r = (W - PAD - 20, y + 5, W - PAD, y + 25)
+        r = (right - PAD - 20, y + 5, right - PAD, y + 25)
         c.box(r, P_ON if on else P_BOX, P_EDGE)
         if on:
             c.rect(r[0] + 6, r[1] + 6, r[2] - 6, r[3] - 6, (235, 245, 235))
-        c.text(font, PAD, mid(y, y + ROW), label, P_TEXT if key != 'enabled' or on else P_HINT)
-        hits.append(((0, y, W, y + ROW), ('toggle', key)))
+        c.text(font, left + PAD, mid(y, y + ROW), label, P_TEXT if key != 'enabled' or on else P_HINT)
+        hits.append(((left, y, right, y + ROW), ('toggle', key)))
 
     def slider(y, key, track, share):
         # a track filled up to the knob; clicked or dragged anywhere along it
@@ -1955,7 +1955,8 @@ def render_panel(cfg, res, font, measured=None):
     y += ROW
     toggle(y, 'clip_marks', u'Сколько осталось в барабане у врагов')
     y += ROW
-    toggle(y, 'fire_count', u'Счётчик врагов на линии огня')
+    toggle(y, 'fire_count', u'Линии к врагам', right=W // 2)
+    toggle(y, 'fire_number', u'Показывать число', left=W // 2)
     y += ROW
     toggle(y, 'fire_line_aim', u'Те, кто целится в меня, рисуются красным')
     y += ROW
@@ -2819,13 +2820,17 @@ DIGITS = {
 }
 
 
+def number_metrics(text, h):
+    """Digit and outline sizes, then the total width and height in screen pixels."""
+    k = max(2, int(round(h / 8.0)))       # pixels of a digit's dot
+    o = max(1, k // 2)                    # of the outline
+    return k, o, len(text) * 6 * k - k + 2 * o, 7 * k + 2 * o
+
+
 def number_png(text, h, rgb, opacity=1.0):
     """A number about h pixels high in rgb, outlined dark, of blocky 5x7 digits, drawn with
     `opacity`; (png, w, h)."""
-    k = max(2, int(round(h / 8.0)))       # pixels of a digit's dot
-    o = max(1, k // 2)                    # of the outline
-    w = len(text) * 6 * k - k + 2 * o
-    hh = 7 * k + 2 * o
+    k, o, w, hh = number_metrics(text, h)
     c = Canvas(w, hh, (0, 0, 0, 0))
     # the outline fades less than the digits, so a pale number still reads over a bright ground
     for grow, rgba in ((o, (12, 12, 12, int(230 * (0.5 + 0.5 * opacity)))),
@@ -3838,6 +3843,10 @@ COUNT_RGB = ((150, 150, 150), (70, 230, 80), (235, 60, 50))   # none, 1-2, 3 and
 COUNT_MANY = 3            # from this many enemies in the line of fire the number is red
 
 
+def count_height(k):
+    return max(10, int(round(COUNT_HEIGHT * k)))
+
+
 def count_rgb(count):
     """The colour of the number of enemies in the line of fire: grey for none, green for one
     or two, red for COUNT_MANY and more."""
@@ -4275,9 +4284,9 @@ def light_png(lamp, lit):
 
 class SpotLight(object):
     """A light over the ammo panel: would a shot now get the player spotted by an enemy it
-    can see? Over it, how many of the enemies on the map (spotted, alive) the player's gun has
-    a clear straight line to (_in_line). Each of the two is turned on and off by itself
-    (spot_light, fire_count); the count stays over the light's place with the light off, and
+    can see? Above it, lines to spotted, live enemies in the line of fire (_in_line) and
+    an optional count. The light and the lines are controlled separately
+    (spot_light, fire_count). The lines keep their origin with the light off, and
     then nothing of the light is worked out. Red: yes, even by an enemy whose view range is only spot_view_min times the
     base of its turret; yellow: by one with spot_view_max times; green: by none of them.
 
@@ -4309,11 +4318,11 @@ class SpotLight(object):
         self.line_comps = []      # lines to the enemies, kept for reuse
         self.line_state = None    # avoid touching the GUI for unmoved lines
         self.line_failed = False  # unsupported GUI: skip the lines until next battle
-        self.count_center = None  # centre of the number in screen pixels
+        self.count_center = None  # fixed line origin even while the number is hidden
         self.line_tex = {}        # (diagonal, opacity, aimed, fade) -> (texture, w, h)
         self.lines_on = False     # lines on the screen now: they are moved every frame
-        self.arrow_tex = {}       # (side, colour) -> (texture, w, h)
-        self.count_tex = {}       # how many -> (texture, w, h)
+        self.arrow_tex = {}       # (side, colour, height) -> (texture, w, h)
+        self.count_tex = {}       # (count, height) -> (texture, w, h)
         self.mode = None          # (light on, count on) the looks in self.found were made for
 
     def prepare(self, player):
@@ -4658,7 +4667,7 @@ class SpotLight(object):
         """Keep the count in the same position whether the light is visible or not."""
         owner = self.owner
         sw, sh = GUI.screenResolution()[:2]
-        place = (lit, count, light, count_on, side, sw, sh,
+        place = (lit, count, light, count_on, side, sw, sh, owner.cfg['fire_number'],
                  owner.cfg.get('spot_light_x'), owner.cfg.get('spot_light_y'))
         if place == self.placed:
             return        # as it is on the screen already: no calls into the engine
@@ -4715,30 +4724,32 @@ class SpotLight(object):
         return self.line_tex[key][0]
 
     def _number_texture(self, count, k):
+        height = count_height(k)
         return self._picture(
-            self.count_tex, count, 'hm_count_%d_%d.png' % (count, os.getpid()),
-            lambda: number_png(str(count), max(10, int(round(COUNT_HEIGHT * k))), count_rgb(count)))
+            self.count_tex, (count, height), 'hm_count_%d_%d_%d.png' % (count, height, os.getpid()),
+            lambda: number_png(str(count), height, count_rgb(count)))
 
     def _arrow_texture(self, side, rgb, ch):
-        return self._picture(
-            self.arrow_tex, (side, rgb), 'hm_arrow_%s_%d_%d.png' % (side, COUNT_RGB.index(rgb),
-                                                                    os.getpid()),
-            lambda: arrow_png(ch, rgb, side))
+        name = 'hm_arrow_%s_%d_%d_%d.png' % (side, COUNT_RGB.index(rgb), ch, os.getpid())
+        return self._picture(self.arrow_tex, (side, rgb, ch), name, lambda: arrow_png(ch, rgb, side))
 
     def _show_count(self, count, middle, bottom, sw, sh, k, side=None):
-        """The number of the enemies in the line of fire, its middle at pixel column `middle`
-        and its bottom at pixel row `bottom`, coloured by count_rgb; and an arrow to `side`
-        beside it, in its colour, if side is set."""
-        ctex, cw, ch = self._number_texture(count, k)
+        """Keep the arrow and line origin fixed without loading hidden digits."""
         n = self.count_comp
-        if n is None:
-            n = self.count_comp = ThreatMarks._new_comp(ctex)
-        elif n.textureName != ctex:
-            n.textureName = ctex
-        n.width, n.height = cw, ch
-        n.position = ((middle - cw * 0.5) / sw * 2.0 - 1.0, 1.0 - (bottom - ch) / sh * 2.0,
-                      LIGHT_Z)
-        n.visible = True
+        if self.owner.cfg['fire_number']:
+            ctex, cw, ch = self._number_texture(count, k)
+            if n is None:
+                n = self.count_comp = ThreatMarks._new_comp(ctex)
+            elif n.textureName != ctex:
+                n.textureName = ctex
+            n.width, n.height = cw, ch
+            n.position = ((middle - cw * 0.5) / sw * 2.0 - 1.0, 1.0 - (bottom - ch) / sh * 2.0,
+                          LIGHT_Z)
+            n.visible = True
+        else:
+            if n is not None:
+                n.visible = False
+            cw, ch = number_metrics(str(count), count_height(k))[2:]
         self.count_center = (middle, bottom - ch * .5)
         a = self.arrow_comp
         if side is None:
@@ -4931,13 +4942,13 @@ class Heatmap(object):
                 yield self.spot._line_texture()
                 if self.cfg['fire_line_aim']:
                     yield self.spot._line_texture(aimed=True)
-            for count in (1, 2, 3, 4, 5):
-                tex, _, h = self.spot._number_texture(count, k)
-                yield tex
-                if count in (1, COUNT_MANY):
-                    rgb = count_rgb(count)
-                    for side in ('left', 'right'):
-                        yield self.spot._arrow_texture(side, rgb, h)[0]
+            h = number_metrics('1', count_height(k))[3]
+            for count in (1, COUNT_MANY):
+                for side in ('left', 'right'):
+                    yield self.spot._arrow_texture(side, count_rgb(count), h)[0]
+            if self.cfg['fire_number']:
+                for count in (1, 2, 3, 4, 5):
+                    yield self.spot._number_texture(count, k)[0]
         if self.cfg['best_point']:
             yield self._mark_texture()
         if self.cfg['threat_marks']:

@@ -65,6 +65,17 @@ spotter.typeDescriptor.turret = Obj(circularVisionRadius=400.0)
 ENTITIES[spotter.id] = spotter
 use_map('open_field', [])
 g.cfg['debug'] = True
+fresh_root = os.path.join(TEMP, 'fresh')
+fresh = hm._load_config(fresh_root)
+with open(os.path.join(fresh_root, hm.CONFIG_PATH)) as f:
+    first_save = json.load(f)
+check(all(cfg['fire_count'] is True and cfg['fire_line_alpha'] > 0
+          and cfg['fire_number'] is False for cfg in (fresh, first_save)),
+      'a fresh installation starts with visible lines and no number')
+check(g.cfg['fire_count'] is False and saved()['fire_count'] is False,
+      'an existing preference to hide the lines survives the update')
+check(hm.DEFAULTS['fire_number'] is False and g.cfg['fire_number'] is False
+      and saved()['fire_number'] is False, 'old settings gain a separate number toggle, off by default')
 # the heatmap off: the light does without it, and the rays counted below are the light's
 g.apply_settings({'spot_light': True, 'fire_count': True, 'enabled': False})
 for bad in ('not a number', None, {}, 'NaN', 'Infinity', 10 ** 400):
@@ -90,6 +101,22 @@ def settle():
     g.spot.found.clear()
     frames(30)
     return light()
+
+
+def arrow():
+    a = g.spot.arrow_comp
+    if a is None or not a.visible:
+        return None
+    return a.textureName.split('/')[-1].split('_')[2]
+
+
+def lines():
+    return [c for c in g.spot.line_comps if c.visible]
+
+
+def no_number_created():
+    return (g.spot.count_comp is None and not g.spot.count_tex and
+            not any(f.startswith('hm_count_') for f in os.listdir(CACHE)))
 
 
 check(abs(g.spot.camo(STATE.player) - 0.12) < 1e-9,
@@ -139,6 +166,8 @@ spotter.matrix.translation = (0.0, 0.0, 250.0)
 use_map('open_field_2', [])
 WALL['x'] = 5.0
 check(settle() == 0, 'a building between: green')
+check(not g.spot.found[spotter.id][4] and not lines() and arrow() is None and no_number_created(),
+      'zero clear targets: no zero, number component or number textures by default')
 WALL['x'] = None
 check(settle() == 2, 'red again in the open')
 
@@ -150,6 +179,82 @@ def in_line():
     return int(n.textureName.split('/')[-1].split('_')[2])
 
 
+def fire_layout():
+    sprites = lines()
+    if arrow() is not None:
+        sprites.append(g.spot.arrow_comp)
+    return [(c, tuple(c.position), c.width, c.height, c.textureName) for c in sprites]
+
+
+def check_number_toggle():
+    """The panel changes only the digit, even with a stationary camera and target."""
+    before, origin, state = fire_layout(), g.spot.count_center, g.spot.line_state
+    initial = g.cfg['fire_number']
+    game.handleKeyEvent(PANEL_KEY)
+    try:
+        for show in (not initial, initial):
+            look = g.spot.found[spotter.id]
+            check(click(('toggle', 'fire_number')) and g.cfg['fire_number'] is show
+                  and saved()['fire_number'] is show and saved()['fire_count'] is True
+                  and g.spot.found.get(spotter.id) is look and fire_layout() == before,
+                  'changing number visibility to %s keeps the target checks and sprites' % show)
+            frames(3)
+            n = g.spot.count_comp
+            check((in_line() == 1 if show else n is None or not n.visible)
+                  and g.spot.lines_on and g.spot.line_state is state
+                  and g.spot.count_center == origin and fire_layout() == before,
+                  'number %s: same line origin, textures, positions and arrow' % show)
+    finally:
+        game.handleKeyEvent(KeyEvent(1))
+
+
+def check_number_resize():
+    """The digit was shown, then hidden at 1080p. Resize before showing it again."""
+    original = hm.GUI.screenResolution
+    old_layout, old_center = fire_layout(), g.spot.count_center
+    old_arrow = g.spot.arrow_comp.textureName
+    old_texture, old_cache = g.spot.count_comp.textureName, dict(g.spot.count_tex)
+    try:
+        hm.GUI.screenResolution = lambda: (5120., 1440.)
+        frames(5)
+        before, origin, state = fire_layout(), g.spot.count_center, g.spot.line_state
+        a = g.spot.arrow_comp
+        check(arrow() == 'right' and a.height == 96 and a.textureName != old_arrow
+              and not g.spot.count_comp.visible and g.spot.count_tex == old_cache,
+              'resizing to 1440p scales the arrow without loading the hidden number')
+        g.apply_settings({'fire_number': True})
+        frames(3)
+        n = g.spot.count_comp
+        check(in_line() == 1 and n.textureName != old_texture and n.height == a.height == 96
+              and origin[0] == 2560. and abs(origin[1] - ((1. - n.position[1])*720 + n.height*.5)) < .01
+              and g.spot.count_center == origin and g.spot.line_state is state
+              and fire_layout() == before,
+              'the new 1440p number fits the existing line origin and arrow exactly')
+    finally:
+        hm.GUI.screenResolution = original
+    frames(3)
+    check(in_line() == 1 and g.spot.count_comp.textureName == old_texture
+          and g.spot.count_center == old_center and fire_layout() == old_layout,
+          'back at 1080p the digit, arrow and lines use their original textures and positions')
+
+
+ahead = STATE.cam
+STATE.cam = look_at((0.0, 6.0, -12.0), (-200.0, 1.5, 22.0))
+frames(5)
+check(arrow() == 'right' and len(lines()) == 1 and g.spot.lines_on and no_number_created(),
+      'a clear target off screen has a line and turn arrow without creating the digit')
+g.apply_settings({'fire_count': False})
+frames(30)
+check(not lines() and arrow() is None and no_number_created(),
+      'the master switch hides both lines and arrows while the number is disabled')
+g.apply_settings({'fire_count': True})
+frames(30)
+check(arrow() == 'right' and len(lines()) == 1 and no_number_created(),
+      'turning fire indicators back on keeps the number disabled')
+check_number_toggle()
+check_number_resize()
+STATE.cam = ahead
+frames(5)
 check(in_line() == 1, 'one enemy in the open: 1 over the light')
 n, c = g.spot.count_comp, g.spot.comp
 check(abs(n.position[0] + n.width / 1920.0 - (c.position[0] + c.width / 1920.0)) < 0.01
@@ -171,8 +276,7 @@ def png_colours(path):
 
 # the pictures themselves have those colours: the number of 1 is green, of 3 red, of 0 grey
 for k, rgb in ((1, (70, 230, 80)), (3, (235, 60, 50)), (0, (150, 150, 150))):
-    tex = g.spot._picture(g.spot.count_tex, k, 'hm_count_%d_%d.png' % (k, os.getpid()),
-                          lambda k=k: hm.number_png(str(k), 72, hm.count_rgb(k)))[0]
+    tex = g.spot._number_texture(k, 1.)[0]
     colours = png_colours(os.path.join(CACHE, tex.split('/')[-1]))
     check(colours == set([rgb]), 'the picture of %d is drawn in %r (%r)' % (k, rgb, colours))
 with open(os.path.join(CACHE, n.textureName.split('/')[-1]), 'rb') as f:
@@ -197,13 +301,6 @@ check(in_line() == 1, 'back to 1')
 
 
 # ---- the arrow: none of them near the crosshair, which way to turn ----
-def arrow():
-    a = g.spot.arrow_comp
-    if a is None or not a.visible:
-        return None
-    return a.textureName.split('/')[-1].split('_')[2]
-
-
 check(arrow() is None, 'the enemy in the line of fire is ahead: no arrow')
 STATE.cam = look_at((0.0, 6.0, -12.0), (-200.0, 1.5, 22.0))     # the camera turned left
 frames(5)
@@ -231,10 +328,6 @@ check(arrow() is None, 'facing it again: no arrow')
 
 
 # ---- lines remain with or without the turn arrow ----
-def lines():
-    return [c for c in g.spot.line_comps if c.visible]
-
-
 def sprite_pixels(c):
     return image_rgba(open(os.path.join(CACHE, c.textureName.split('/')[-1]), 'rb').read())
 
@@ -348,11 +441,16 @@ def green_or_red(x, y):
 plain_tex = ls[0].textureName
 g.apply_settings({'fire_line_clear': True})
 frames(2)
-red_pixels = [green_or_red(960, 540 + d) for d in (0, 40, 65, 80, 95, 105, 130)]
+sample_offsets = (0, 40, 65, 80, 95, 105, 130)
+red_pixels = [green_or_red(960, 540 + d) for d in sample_offsets]
 check([p[3] for p in red_pixels[:2]] == [0, 0] and
       0 < red_pixels[2][3] < red_pixels[3][3] < red_pixels[4][3] < 166 and
       red_pixels[-2:] == [(255, 55, 45, 166)]*2 and in_line() == 1 and number.visible,
       'the centre is clear, the red stroke fades smoothly to its original opacity outside')
+check_number_toggle()
+check(g.cfg['fire_line_clear'] and g.cfg['fire_line_aim'] and
+      [green_or_red(960, 540 + d) for d in sample_offsets] == red_pixels,
+      'hiding and restoring the number preserves the red line and the clear zone fade')
 g.apply_settings({'fire_line_aim': False})
 frames(2)
 check(green_or_red(960, 620) == (45, 255, 65, red_pixels[3][3]),
